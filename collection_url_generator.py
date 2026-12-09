@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Tuple, Optional, Dict
 import logging
 import argparse
+from urllib.parse import parse_qs, urlsplit
 import browser
 from browser import init_selenium, build_driver
 from turbox.hotel_config import (
@@ -17,6 +18,7 @@ from turbox.hotel_config import (
     read_hotel_urls_config,
 )
 from turbox.paths import CONFIG_DIR, DEBUG_DIR, POSTS_COLLECTIONS_DIR
+from turbox.jobs import stop_requested
 from turbox.search_config import (
     build_filtered_url,
     parse_config_links,
@@ -42,6 +44,7 @@ DEFAULT_CONFIG = {
 }
 
 PRICE = "PRICE"
+URL_ONLY = "URL_ONLY"
 NO_RESULTS = "NO_RESULTS"
 PRICE_PARSE_ERROR = "PRICE_PARSE_ERROR"
 REQUEST_ERROR = "REQUEST_ERROR"
@@ -462,8 +465,8 @@ def set_adults(driver, adults: int) -> bool:
     if adults == 2:
         logger.info("Взрослых 2 (по умолчанию), пропускаем")
         return True
-    logger.warning("Изменение взрослых не поддерживается")
-    return True
+    logger.error("Обычный режим поддерживает только 2 взрослых (запрошено: %s)", adults)
+    return False
 
 def _has_no_results(driver) -> bool:
     """Проверяет известное сообщение OnlineTours об отсутствии предложений."""
@@ -643,8 +646,18 @@ def extract_final_date(driver, original_start_date: datetime, original_end_date:
 
         original_str = original_start_date.strftime("%d.%m.%Y")
         original_range_str = f"{original_start_date.strftime('%d.%m.%Y')}-{original_end_date.strftime('%d.%m.%Y')}"
-
-        if date_text != original_str and date_text != original_range_str:
+        months = "янв фев мар апр май июн июл авг сен окт ноя дек".split()
+        def display(value):
+            return f"{value.day} {months[value.month - 1]}"
+        normalized = re.sub(r"\s*[-–—]\s*", " - ", date_text.lower()).strip()
+        unchanged = {original_str, original_range_str, original_range_str.replace("-", " - ")}
+        if original_start_date == original_end_date:
+            unchanged.add(display(original_start_date))
+        else:
+            unchanged.add(f"{display(original_start_date)} - {display(original_end_date)}")
+            if original_start_date.month == original_end_date.month:
+                unchanged.add(f"{original_start_date.day} - {display(original_end_date)}")
+        if normalized not in unchanged:
             return date_text
         return None
     except Exception as e:
@@ -655,9 +668,10 @@ def fill_form_and_get_url(city: str, country: str, start_date: datetime, end_dat
     request_started = time.perf_counter()
     timings = {}
     stage_started = request_started
-    init_selenium()
-    driver = build_driver(eager=True)
+    driver = None
     try:
+        init_selenium()
+        driver = build_driver(eager=True)
         driver.get(BASE_URL)
         time.sleep(2)
         logger.info("Главная страница загружена")
@@ -687,11 +701,11 @@ def fill_form_and_get_url(city: str, country: str, start_date: datetime, end_dat
 
         try:
             search_btn = browser.WebDriverWait(driver, 10).until(
-                browser.EC.element_to_be_clickable((browser.By.XPATH, "//button[contains(@class, 'bg-orange-500') and contains(., 'Найти тур')]"))
+                browser.EC.element_to_be_clickable((browser.By.XPATH, "//button[normalize-space(.)='Найти тур']"))
             )
         except:
             search_btn = browser.WebDriverWait(driver, 10).until(
-                browser.EC.element_to_be_clickable((browser.By.XPATH, "//button[contains(text(), 'Найти тур')]"))
+                browser.EC.element_to_be_clickable((browser.By.XPATH, "//button[contains(normalize-space(.), 'Найти тур')]"))
             )
 
         driver.execute_script("arguments[0].scrollIntoView(true);", search_btn)
@@ -737,7 +751,11 @@ def fill_form_and_get_url(city: str, country: str, start_date: datetime, end_dat
             new_url = build_filtered_url(url, extra_filters)
             if new_url != url:
                 logger.info(f"Новый URL с фильтрами: {new_url}")
+                # Navigate explicitly so a price from the unfiltered document cannot
+                # satisfy the first poll for the filtered result.
+                old_document = driver.find_element(browser.By.TAG_NAME, "html")
                 driver.get(new_url)
+                browser.WebDriverWait(driver, 20).until(browser.EC.staleness_of(old_document))
                 browser.WebDriverWait(driver, 20).until(lambda d: "/tours/" in d.current_url)
                 url = driver.current_url
                 logger.info(f"Финальный URL после фильтров: {url}")
@@ -770,7 +788,10 @@ def fill_form_and_get_url(city: str, country: str, start_date: datetime, end_dat
 
             if state == PRICE:
                 min_price = extract_min_price(driver)
-                if min_price:
+                floor = extra_filters.get("price_min")
+                ceiling = extra_filters.get("price_max")
+                if (min_price and (floor is None or min_price >= floor)
+                        and (ceiling is None or min_price <= ceiling)):
                     price_status = PRICE
                     logger.info("Price state: PRICE")
                     logger.info(f"Минимальная цена: {min_price}")
@@ -841,16 +862,24 @@ def fill_form_and_get_url(city: str, country: str, start_date: datetime, end_dat
         return {
             "url": url,
             "extra_info": extra_info,
-            "status": price_status or PRICE,
+            "status": price_status or URL_ONLY,
             "cheapest_date_status": cheapest_date_status,
         }
 
     except Exception as e:
         logger.error(f"Ошибка: {e}")
-        save_debug_info(driver, "general")
+        if driver is not None:
+            try:
+                save_debug_info(driver, "general")
+            except Exception as debug_error:
+                logger.warning("Не удалось записать диагностику: %s", debug_error)
         return None
     finally:
-        driver.quit()
+        if driver is not None:
+            try:
+                driver.quit()
+            except Exception as close_error:
+                logger.warning("Не удалось закрыть браузер: %s", close_error)
         elapsed = time.perf_counter() - request_started
         timing_text = ", ".join(f"{name}={value:.1f}s" for name, value in timings.items())
         if timing_text:
@@ -861,7 +890,7 @@ def main(config_file=CONFIG_FILE, output_file=OUTPUT_FILE, limit: Optional[int] 
     try:
         sections = read_sections(config_file)
         config = parse_config_parameters(sections)
-        requests = parse_config_links(sections)
+        requests = parse_config_links(sections, earliest=datetime.now().date())
     except Exception as e:
         logger.error(f"Ошибка чтения конфигурации: {e}")
         return 2
@@ -873,12 +902,18 @@ def main(config_file=CONFIG_FILE, output_file=OUTPUT_FILE, limit: Optional[int] 
         logger.warning("Нет запросов в файле")
         return 2
 
-    last_index = get_last_index(output_file)
+    try:
+        last_index = get_last_index(output_file)
+    except (OSError, ValueError) as error:
+        logger.error("Не удалось прочитать существующий файл результата: %s", error)
+        return 2
     current_index = last_index + 1
     status_counts = Counter()
     cheapest_date_unavailable_count = 0
 
     for city, country, start_date, end_date, nights_min, nights_max, adults, extra_filters in requests:
+        if stop_requested():
+            return 130
         if start_date == end_date:
             date_desc = start_date.strftime('%d.%m.%Y')
         else:
@@ -891,7 +926,11 @@ def main(config_file=CONFIG_FILE, output_file=OUTPUT_FILE, limit: Optional[int] 
 
         logger.info(f"\n{'='*60}\n{city} -> {country}, даты {date_desc}, ночей {nights_desc}, взрослых {adults}, фильтры: {extra_filters}\n{'='*60}")
 
-        result = fill_form_and_get_url(city, country, start_date, end_date, nights_min, nights_max, adults, config["search_min_price_data"], extra_filters)
+        try:
+            result = fill_form_and_get_url(city, country, start_date, end_date, nights_min, nights_max, adults, config["search_min_price_data"], extra_filters)
+        except Exception as error:
+            logger.error("Ошибка отдельного запроса: %s", type(error).__name__)
+            result = None
 
         if not result:
             logger.error("REQUEST_ERROR: не удалось получить результат запроса")
@@ -907,27 +946,21 @@ def main(config_file=CONFIG_FILE, output_file=OUTPUT_FILE, limit: Optional[int] 
         if result.get("cheapest_date_status") == CHEAPEST_DATE_UNAVAILABLE:
             cheapest_date_unavailable_count += 1
 
-        append_result(
-            current_index,
-            city,
-            country,
-            start_date,
-            end_date,
-            nights_min,
-            nights_max,
-            adults,
-            result["url"],
-            result["extra_info"],
-            output_file=output_file,
-        )
+        try:
+            append_result(current_index, city, country, start_date, end_date, nights_min,
+                          nights_max, adults, result["url"], result["extra_info"], output_file=output_file)
+        except OSError as error:
+            logger.error("Критическая ошибка записи результата #%s: %s", current_index, error)
+            return 2
         logger.info(f"Сохранён #{current_index}: {status}")
         current_index += 1
 
     logger.info(
-        "Итоговая статистика: total=%d, price=%d, no_results=%d, "
+        "Итоговая статистика: total=%d, price=%d, url_only=%d, no_results=%d, "
         "price_parse_error=%d, request_error=%d, cheapest_date_unavailable=%d",
         len(requests),
         status_counts[PRICE],
+        status_counts[URL_ONLY],
         status_counts[NO_RESULTS],
         status_counts[PRICE_PARSE_ERROR],
         status_counts[REQUEST_ERROR],
@@ -978,42 +1011,38 @@ def set_departure_city(driver, city: str) -> bool:
 
         driver.execute_script("arguments[0].scrollIntoView({block:'center'});", inp)
         time.sleep(0.2)
-        inp.click()
+        driver.execute_script("arguments[0].focus(); arguments[0].click();", inp)
         inp.send_keys(browser.Keys.CONTROL + "a")
         inp.send_keys(browser.Keys.DELETE)
         time.sleep(0.3)
         inp.send_keys(city)
         time.sleep(0.6)
 
-        try:
-            dropdown = browser.WebDriverWait(driver, 4).until(
-                browser.EC.presence_of_element_located((browser.By.XPATH, "//div[contains(@class, 'absolute') and contains(@class, 'z-50')]"))
-            )
-            try:
-                target = dropdown.find_element(browser.By.XPATH, f".//div[contains(@class, 'cursor-pointer') and normalize-space()='{city}']")
-            except:
-                target = dropdown.find_element(browser.By.XPATH, f".//div[contains(@class, 'cursor-pointer')]//*[normalize-space()='{city}']/..")
-            target.click()
-            time.sleep(0.4)
-        except:
-            pass
+        def exact_option(current_driver):
+            items = current_driver.find_elements(browser.By.CSS_SELECTOR,
+                '[role="option"], div.cursor-pointer, li')
+            return next((element for element in items if element.is_displayed()
+                         and element.text.strip().casefold() == city.casefold()), False)
 
-        return True
+        target = browser.WebDriverWait(driver, 8).until(exact_option)
+        browser._safe_click(driver, target)
+        return (inp.get_attribute("value") or "").strip().casefold() == city.casefold()
     except Exception as e:
         logger.error(f"Не удалось установить город {city}: {e}")
         save_debug_info(driver, f"set_city_{city}")
         return False
 
 def click_find_tour_button(driver) -> bool:
-    """Нажимает кнопку 'Найти тур' (ищет по тексту и классу, как в старом коде)."""
+    """Отправляет форму поиска на странице отеля."""
     try:
         try:
             btn = browser.WebDriverWait(driver, 10).until(
-                browser.EC.element_to_be_clickable((browser.By.XPATH, "//button[contains(@class, 'bg-orange-500') and contains(., 'Найти тур')]"))
+                browser.EC.element_to_be_clickable((browser.By.XPATH,
+                    "//*[@id='hotelSearchSection']//button[normalize-space(.)='Найти' or normalize-space(.)='Найти тур']"))
             )
         except:
             btn = browser.WebDriverWait(driver, 10).until(
-                browser.EC.element_to_be_clickable((browser.By.XPATH, "//button[contains(text(), 'Найти тур')]"))
+                browser.EC.element_to_be_clickable((browser.By.XPATH, "//button[contains(normalize-space(.), 'Найти тур')]"))
             )
 
         driver.execute_script("arguments[0].scrollIntoView({block:'center'});", btn)
@@ -1027,41 +1056,27 @@ def click_find_tour_button(driver) -> bool:
         return False
 
 def get_cheapest_price_and_url(driver, max_wait_seconds: int = 45) -> Tuple[str, str]:
-    """
-    Ещё более терпеливая версия.
-    Ждёт до max_wait_seconds (по умолчанию 45 сек), пока не появится кнопка с реальной ценой "от XXX ₽".
-    """
-    price_pattern = re.compile(r'от\s+([\d\s\xa0]+)')
-    deadline = time.time() + max_wait_seconds
+    """Возвращает минимальную видимую цену из списка предложений отеля."""
+    price_pattern = re.compile(r'от\s+([\d\s]+)\s*(?:₽|р)')
+    deadline = time.monotonic() + max_wait_seconds
 
-    while time.time() < deadline:
+    while time.monotonic() < deadline and not stop_requested():
         time.sleep(1.5)
         try:
-            buttons = driver.find_elements(browser.By.CSS_SELECTOR, "a.bg-orange-500")
+            empty_xpath = ("//*[self::h2 or self::h3 or self::h4]"
+                           "[normalize-space(.)='В этот день туров нет' or "
+                           "normalize-space(.)='Таких предложений у туроператоров не нашлось']")
+            if any(element.is_displayed() for element in driver.find_elements(browser.By.XPATH, empty_xpath)):
+                return NO_RESULTS, driver.current_url
+            prices = []
+            buttons = driver.find_elements(browser.By.CSS_SELECTOR, 'a[href^="/offer_groups"], a.bg-orange-500')
             for btn in buttons:
-                try:
-                    span = btn.find_element(browser.By.TAG_NAME, "span")
-                    price_text = span.text.strip()
-                except:
-                    price_text = btn.text.strip()
-
-                m = price_pattern.search(price_text)
-                if m:
-                    num = m.group(1).replace(' ', '').replace('\xa0', '').replace('&nbsp;', '')
-                    if num.isdigit():
-                        price_str = f"от {int(num):,} р".replace(',', ' ')
-                        return price_str, driver.current_url
+                if btn.is_displayed() and (match := price_pattern.search(btn.text)):
+                    prices.append(int(re.sub(r"\s+", "", match[1])))
+            if prices:
+                price_str = f"от {min(prices):,} р".replace(',', ' ')
+                return price_str, driver.current_url
         except Exception:
-            pass
-
-        try:
-            no_res = driver.find_element(
-                browser.By.XPATH,
-                "//h3[normalize-space()='Таких предложений у туроператоров не нашлось']"
-            )
-            if no_res.is_displayed():
-                return "NO_RESULTS", driver.current_url
-        except:
             pass
 
     logger.warning(f"Таймаут {max_wait_seconds} сек: не дождались реальной цены")
@@ -1069,7 +1084,7 @@ def get_cheapest_price_and_url(driver, max_wait_seconds: int = 45) -> Tuple[str,
         save_debug_info(driver, "price_timeout")
     except:
         pass
-    return "NO_RESULTS", driver.current_url
+    return PRICE_PARSE_ERROR, driver.current_url
 
 # === НОВЫЕ ФУНКЦИИ ДЛЯ УМНОГО ЗАГОЛОВКА ===
 
@@ -1113,36 +1128,41 @@ def extract_meal_type(driver) -> str:
 
 # === КОНЕЦ НОВЫХ ФУНКЦИЙ ===
 
-def run_hotel_city_mode():
+def run_hotel_city_mode(hotel_file=CONFIG_DIR / "hotel_urls.txt",
+                        cities_file=CONFIG_DIR / "departure_cities.txt", output_file=None):
     """Новый режим для конкретных отелей + разные города вылета.
     Полностью независим от старого collection-логики.
     """
     logger.info("=== Запущен HOTEL CITY MODE ===")
     try:
-        hotel_urls = read_hotel_urls_config()
-        cities = read_departure_cities()
+        hotel_urls = read_hotel_urls_config(hotel_file, earliest=datetime.now().date())
+        cities = read_departure_cities(cities_file, unique=True)
+        if not cities:
+            raise ValueError("Укажите хотя бы один город вылета")
     except Exception as e:
         logger.error(f"Ошибка чтения конфигов hotel mode: {e}")
-        input("Нажмите Enter для выхода...")
-        return
+        return 2
 
     logger.info(f"Отелей: {len(hotel_urls)}, городов: {len(cities)}")
 
     OUTPUT_DIR = POSTS_COLLECTIONS_DIR
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    out_file = OUTPUT_DIR / f"hotel_cities_{ts}.txt"
-
-    all_lines = []  # Теперь заголовки формируются для каждого отеля отдельно
+    out_file = output_file or OUTPUT_DIR / f"hotel_cities_{ts}.txt"
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    errors = 0
 
     for hotel_idx, base_url in enumerate(hotel_urls, 1):
+        if stop_requested():
+            return 130
         logger.info(f"\n=== Отель {hotel_idx} ===")
         logger.info(f"URL: {base_url[:100]}...")
-        init_selenium()
-        driver = build_driver(eager=True)
+        driver = None
         hotel_name = "Unknown Hotel"
         hotel_lines = []
         try:
+            init_selenium()
+            driver = build_driver(eager=True)
             driver.get(base_url)
             time.sleep(2.5)
             hotel_name = extract_hotel_name(driver)
@@ -1171,64 +1191,88 @@ def run_hotel_city_mode():
 
             city_idx = 1  # Счётчик туров для каждого отеля
             for city in cities:
+                if stop_requested():
+                    break
                 logger.info(f"  Обрабатываем город: {city}")
-                if not set_departure_city(driver, city):
-                    hotel_lines.append(f"{city_idx}. {city} - NO_RESULTS")
-                    city_idx += 1
-                    continue
-
-                if not click_find_tour_button(driver):
-                    hotel_lines.append(f"{city_idx}. {city} - NO_RESULTS")
-                    city_idx += 1
-                    continue
-
-                time.sleep(3)
-                logger.info(f"    Ожидаем загрузки цен для {city} (до 45 сек)...")
-                price, final_url = get_cheapest_price_and_url(driver)
-                if price == "NO_RESULTS":
-                    hotel_lines.append(f"{city_idx}. {city} - NO_RESULTS")
-                else:
-                    # ДОБАВЛЯЕМ URL ЧЕРЕЗ РАЗДЕЛИТЕЛЬ
-                    hotel_lines.append(f"{city_idx}. {city} - {price} | {final_url}")
+                try:
+                    # Reset the page for each city so a failed submission cannot
+                    # reuse the previous city's result.
+                    driver.get(base_url)
+                    city_input = browser.WebDriverWait(driver, 10).until(
+                        browser.EC.presence_of_element_located((browser.By.ID, "departureCity")))
+                    shown_city = (city_input.get_attribute("value") or "").strip()
+                    current_city = parse_qs(urlsplit(driver.current_url).query).get("depart_city_id")
+                    if shown_city.casefold() != city.casefold():
+                        if not set_departure_city(driver, city):
+                            raise ValueError("Город вылета не выбран")
+                        if not click_find_tour_button(driver):
+                            raise ValueError("Поиск не запущен")
+                        browser.WebDriverWait(driver, 20).until(lambda d: (
+                            (city_id := parse_qs(urlsplit(d.current_url).query).get("depart_city_id"))
+                            and city_id != current_city))
+                        # Новая выдача загружается с подтверждёнными параметрами URL.
+                        driver.get(driver.current_url)
+                    confirmed = driver.find_element(browser.By.ID, "departureCity").get_attribute("value")
+                    confirmed_id = parse_qs(urlsplit(driver.current_url).query).get("depart_city_id")
+                    if not confirmed_id or not confirmed or confirmed.strip().casefold() != city.casefold():
+                        raise ValueError("Город в выдаче не подтверждён")
+                    price, final_url = get_cheapest_price_and_url(driver)
+                    if price == PRICE_PARSE_ERROR:
+                        errors += 1
+                    details = price if price in {NO_RESULTS, PRICE_PARSE_ERROR} else f"{price} | {final_url}"
+                    hotel_lines.append(f"{city_idx}. {city} - {details}")
+                except Exception as error:
+                    errors += 1
+                    logger.warning("Ошибка поиска для %s: %s", city,
+                                   str(error) if isinstance(error, ValueError) else type(error).__name__)
+                    hotel_lines.append(f"{city_idx}. {city} - {REQUEST_ERROR}")
+                    price = REQUEST_ERROR
 
                 logger.info(f"    {city} → {price}")
+                logger.info("Сохранён #%s: %s", city_idx, price if price in {NO_RESULTS, REQUEST_ERROR, PRICE_PARSE_ERROR} else PRICE)
                 city_idx += 1
 
                 time.sleep(1.0)
 
             hotel_lines.append("")  # разделитель между отелями
-            all_lines.extend(hotel_lines)
         except Exception as e:
+            errors += 1
             logger.error(f"Ошибка по отелю {hotel_name}: {e}")
-            safe_city = city if 'city' in locals() else "unknown"
-            save_debug_info(driver, f"hotel_{hotel_idx}_{safe_city}")
-            hotel_lines.append(f"Ошибка обработки отеля: {e}")
+            if not hotel_lines:
+                hotel_lines.append(f"Отель {hotel_idx}: {hotel_name}")
+            hotel_lines.append(f"Ошибка обработки отеля: {REQUEST_ERROR}")
         finally:
-            try:
-                driver.quit()
-            except:
-                pass
-
-    # Сохраняем результат
-    with open(out_file, "w", encoding="utf-8") as f:
-        f.write("\n".join(all_lines))
+            if driver is not None:
+                try:
+                    driver.quit()
+                except Exception as error:
+                    logger.warning("Не удалось закрыть браузер: %s", type(error).__name__)
+        try:
+            with out_file.open("a", encoding="utf-8") as output:
+                output.write("\n".join(hotel_lines).rstrip() + "\n\n")
+        except OSError as error:
+            logger.error("Ошибка записи гостиничных результатов: %s", error)
+            return 2
 
     logger.info(f"\nГотово! Результат сохранён: {out_file}")
     logger.info("=== HOTEL CITY MODE завершён ===")
-    input("Нажмите Enter для выхода...")
+    return 130 if stop_requested() else (2 if errors else 0)
 
 # ==================== КОНЕЦ НОВОГО РЕЖИМА ====================
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="collection_url_generator (collection + hotel city mode)")
     parser.add_argument("--hotel-mode", action="store_true", help="Запустить режим для конкретных отелей + разные города вылета")
+    parser.add_argument("--hotel-file", type=Path, default=CONFIG_DIR / "hotel_urls.txt")
+    parser.add_argument("--cities-file", type=Path, default=CONFIG_DIR / "departure_cities.txt")
     parser.add_argument("--config", help="Альтернативный search config (обычный режим)")
     parser.add_argument("--output", help="Альтернативный collection_urls output (обычный режим)")
     parser.add_argument("--limit", type=int, help="Обработать только первые N запросов (удобно для smoke-test)")
     args = parser.parse_args()
 
     if args.hotel_mode:
-        run_hotel_city_mode()
+        raise SystemExit(run_hotel_city_mode(args.hotel_file, args.cities_file,
+                                              Path(args.output).resolve() if args.output else None))
     else:
         raise SystemExit(main(
             config_file=CONFIG_DIR / "url_generation_config.txt" if not args.config else Path(args.config).resolve(),

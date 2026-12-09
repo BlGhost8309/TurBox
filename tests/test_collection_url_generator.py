@@ -139,7 +139,7 @@ class CollectionMainTests(unittest.TestCase):
 searchMinPriceData=true
 
 ЗАПРОСЫ
-Самара|Сочи|23.09.2026|ночей:7|взрослых:2|цена:30000-75000|рейтинг:5|питание:()|сортировка:цена
+Самара|Сочи|23.09.2099|ночей:7|взрослых:2|цена:30000-75000|рейтинг:5|питание:()|сортировка:цена
 """
 
     def test_request_error_is_saved_without_manual_pause(self):

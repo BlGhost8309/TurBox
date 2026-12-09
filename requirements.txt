@@ -2,6 +2,8 @@
 selenium>=4.15
 webdriver-manager>=4.0
 python-dotenv>=1.0   # рекомендуется для .env (credentials)
+Flask>=3.1,<4
+hotel-analytics-core @ git+https://github.com/BlGhost8309/hotel-analytics-core.git@05c9f24c2bb55e905576ee2e7c49aa4518e199e2
 
 # Опционально для улучшений:
 # undetected-chromedriver>=3.5   # для лучшей маскировки от анти-ботов

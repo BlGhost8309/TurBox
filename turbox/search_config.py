@@ -7,10 +7,10 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
-from urllib.parse import parse_qsl, urlparse, urlunparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 logger = logging.getLogger(__name__)
 
@@ -30,14 +30,17 @@ def smart_split(line: str, delimiter: str = "|") -> List[str]:
             current.append(char)
         elif char == ")":
             depth -= 1
+            if depth < 0:
+                raise ValueError("Лишняя закрывающая скобка")
             current.append(char)
         elif char == delimiter and depth == 0:
             result.append("".join(current))
             current = []
         else:
             current.append(char)
-    if current:
-        result.append("".join(current))
+    if depth:
+        raise ValueError("Не закрыта скобка")
+    result.append("".join(current))
     return result
 
 
@@ -74,7 +77,11 @@ def parse_config_parameters(sections: Dict[str, List[str]]) -> Dict[str, Any]:
     for line in params:
         if line.startswith("searchMinPriceData="):
             val = line.split("=", 1)[1].strip().lower()
+            if val not in {"true", "false"}:
+                raise ValueError("searchMinPriceData принимает true или false")
             config["search_min_price_data"] = val == "true"
+        else:
+            raise ValueError(f"Неизвестный параметр: {line.split('=', 1)[0]}")
 
     return config
 
@@ -104,6 +111,8 @@ def parse_extra_filters(filter_str: str) -> Dict[str, Any]:
         part = part.strip()
         if part.startswith("цена:"):
             price_part = part[5:].strip()
+            if price_part in {"", "-"}:
+                raise ValueError("Укажите нижнюю или верхнюю границу цены")
             if "-" in price_part:
                 min_str, max_str = price_part.split("-", 1)
                 if min_str:
@@ -116,12 +125,16 @@ def parse_extra_filters(filter_str: str) -> Dict[str, Any]:
             rating_val = int(part[8:].strip())
             if 5 <= rating_val <= 9:
                 result["rating"] = rating_val
+            else:
+                raise ValueError("Рейтинг должен быть целым числом от 5 до 9")
         elif part.startswith("сортировка:"):
             sort_val = part[11:].strip().lower()
             if sort_val == "цена":
                 result["sort"] = "price"
             elif sort_val == "популярность":
                 result["sort"] = "popularity"
+            else:
+                raise ValueError("Сортировка должна быть по цене или популярности")
         elif part.startswith("питание:"):
             meal_part = part[8:].strip()
             if meal_part.startswith("(") and meal_part.endswith(")"):
@@ -130,16 +143,28 @@ def parse_extra_filters(filter_str: str) -> Dict[str, Any]:
                     meal = meal.strip()
                     if meal in meal_map:
                         result["meal_ids"].append(meal_map[meal])
+                    elif meal:
+                        raise ValueError(f"Неизвестный тип питания: {meal}")
+            else:
+                raise ValueError("Перечислите типы питания в скобках")
+        else:
+            raise ValueError(f"Неизвестный фильтр: {part}")
+
+    low, high = result["price_min"], result["price_max"]
+    if any(n is not None and n <= 0 for n in (low, high)) or (
+        low is not None and high is not None and low > high
+    ):
+        raise ValueError("Неверные границы цены")
 
     return result
 
 
-def parse_config_links(sections: Dict[str, List[str]]) -> List[Tuple]:
+def parse_config_links(sections: Dict[str, List[str]], *, earliest: date | None = None) -> List[Tuple]:
     """Parse all entries from the ЗАПРОСЫ section preserving legacy tuple shape."""
     links = sections.get("ЗАПРОСЫ", [])
     requests: List[Tuple] = []
 
-    for line in links:
+    for row, line in enumerate(links, 1):
         line = line.strip()
         if not line:
             continue
@@ -147,24 +172,18 @@ def parse_config_links(sections: Dict[str, List[str]]) -> List[Tuple]:
         extra_filters: Dict[str, Any] = {}
         parts = smart_split(line)
 
-        filter_indices = [
-            i
-            for i, part in enumerate(parts)
-            if part.startswith(("цена:", "рейтинг:", "сортировка:", "питание:"))
-        ]
-
-        if filter_indices:
-            filter_parts = parts[filter_indices[0] :]
-            filter_str = "|".join(filter_parts)
-            extra_filters = parse_extra_filters(filter_str)
-            parts = parts[: filter_indices[0]]
-
         if len(parts) < 5:
-            logger.warning("Неверный формат строки, пропускаем: %s", line)
-            continue
+            raise ValueError(f"Запрос #{row}: требуется не менее пяти полей")
 
-        city = parts[0]
-        country = parts[1]
+        if len(parts) > 5:
+            try:
+                extra_filters = parse_extra_filters("|".join(parts[5:]))
+            except ValueError as error:
+                raise ValueError(f"Запрос #{row}: {error}") from error
+
+        city, country = (value.strip() for value in parts[:2])
+        if any(not value or ',' in value for value in (city, country)):
+            raise ValueError(f"Запрос #{row}: укажите город и направление без запятых")
         date_range_str = parts[2]
         nights_part = parts[3]
         adults_part = parts[4]
@@ -177,18 +196,23 @@ def parse_config_links(sections: Dict[str, List[str]]) -> List[Tuple]:
             start_date = datetime.strptime(date_range_str.strip(), "%d.%m.%Y")
             end_date = start_date
 
-        nights_match = re.search(r"ночей:(\d+)(?:-(\d+))?", nights_part, re.IGNORECASE)
+        if start_date > end_date or (earliest is not None and start_date.date() < earliest):
+            raise ValueError(f"Запрос #{row}: даты должны идти по порядку и не начинаться в прошлом")
+
+        nights_match = re.fullmatch(r"ночей:(\d+)(?:-(\d+))?", nights_part.strip(), re.IGNORECASE)
         if not nights_match:
-            logger.warning("Не удалось извлечь ночи из: %s", line)
-            continue
+            raise ValueError(f"Запрос #{row}: неверный формат ночей")
         nights_min = int(nights_match.group(1))
         nights_max = int(nights_match.group(2)) if nights_match.group(2) else nights_min
+        if not 1 <= nights_min <= nights_max:
+            raise ValueError(f"Запрос #{row}: укажите положительный диапазон ночей по порядку")
 
-        adults_match = re.search(r"взрослых:(\d+)", adults_part, re.IGNORECASE)
+        adults_match = re.fullmatch(r"взрослых:(\d+)", adults_part.strip(), re.IGNORECASE)
         if not adults_match:
-            logger.warning("Не удалось извлечь взрослых из: %s", line)
-            continue
+            raise ValueError(f"Запрос #{row}: неверный формат числа взрослых")
         adults = int(adults_match.group(1))
+        if adults != 2:
+            raise ValueError(f"Запрос #{row}: обычный поиск поддерживает только 2 взрослых")
 
         requests.append(
             (city, country, start_date, end_date, nights_min, nights_max, adults, extra_filters)
@@ -200,31 +224,16 @@ def parse_config_links(sections: Dict[str, List[str]]) -> List[Tuple]:
 def build_filtered_url(base_url: str, filters: Dict[str, Any]) -> str:
     """Apply OnlineTours filter query parameters without browser interaction."""
     parsed = urlparse(base_url)
-    query_params = dict(parse_qsl(parsed.query, keep_blank_values=True))
-
-    if filters.get("sort"):
-        query_params["sort"] = filters["sort"]
-    if filters.get("price_min") is not None:
-        query_params["price_from"] = str(filters["price_min"])
-    if filters.get("price_max") is not None:
-        query_params["price_to"] = str(filters["price_max"])
-    if filters.get("rating"):
-        query_params["rating"] = str(filters["rating"])
-
-    for key in list(query_params.keys()):
-        if key.startswith("meal_type"):
-            del query_params[key]
-
-    meal_ids = filters.get("meal_ids", [])
-    if meal_ids:
-        query_params["meal_type[]"] = meal_ids
-
-    new_query_parts: List[str] = []
-    for key, value in query_params.items():
-        if isinstance(value, list):
-            for item in value:
-                new_query_parts.append(f"{key}={item}")
-        else:
-            new_query_parts.append(f"{key}={value}")
-
-    return urlunparse(parsed._replace(query="&".join(new_query_parts)))
+    overrides = {}
+    for field, query_key in (("sort", "sort"), ("price_min", "price_from"),
+                             ("price_max", "price_to"), ("rating", "rating")):
+        if filters.get(field) is not None:
+            overrides[query_key] = filters[field]
+    pairs = [
+        (key, value) for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+        if key not in overrides and not (key.startswith("meal_type") and "meal_ids" in filters)
+    ]
+    pairs.extend(overrides.items())
+    pairs.extend(("meal_type[]", meal) for meal in filters.get("meal_ids", []))
+    # Keep bracketed parameter names compatible with existing OnlineTours links.
+    return urlunparse(parsed._replace(query=urlencode(pairs, safe="[]")))

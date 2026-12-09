@@ -8,10 +8,11 @@ from pathlib import Path
 from datetime import datetime
 from typing import Dict, Tuple, List
 import argparse
+import json
+from hashlib import sha256
 
 import browser
 from browser import init_selenium
-from link_converter import login, get_partner_link, save_debug_pack  # Selenium adapter (Stage 1: intentionally preserved)
 from turbox.affiliate_formatting import (
     extract_hotel_name_from_file,
     format_output_line,
@@ -24,6 +25,7 @@ from turbox.affiliate_formatting import (
 )
 from turbox.paths import CONFIG_DIR, DEBUG_DIR, POSTS_COLLECTIONS_DIR
 from turbox.collection_io import read_collection_urls_file
+from turbox.jobs import stop_requested
 
 # === КОНФИГУРАЦИЯ ===
 INPUT_FILE = CONFIG_DIR / "collection_urls.txt"
@@ -37,8 +39,6 @@ DEBUG_MODE = False  # ВАЖНО: False для продакшена. Включ�
 # DEBUG_MODE=False — дебаг-паки не должны сохранять куки.
 # Если будешь отлаживать — временно поставь True, но потом верни обратно.
 
-DEBUG_DIR.mkdir(parents=True, exist_ok=True)
-
 # === ЛОГИРОВАНИЕ ===
 log_fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
 
@@ -46,52 +46,45 @@ console_handler = logging.StreamHandler()
 console_handler.setFormatter(log_fmt)
 console_handler.setLevel(logging.INFO)
 
-file_handler = logging.FileHandler(DEBUG_DIR / "debug_collection_converter.log", mode="w", encoding="utf-8")
-file_handler.setFormatter(log_fmt)
-file_handler.setLevel(logging.DEBUG)
-
 logger = logging.getLogger("collection_link_converter")
 logger.setLevel(logging.DEBUG)
 logger.addHandler(console_handler)
-logger.addHandler(file_handler)
+logger.propagate = False
 
 # Форматирование и SubID вынесены в turbox.affiliate_formatting.
 
 
-def convert_collection_urls(driver, items: List[Tuple], cache: Dict) -> List[Tuple[int, str, str]]:
+def convert_link(driver, source, sub_id, cache, get_link):
+    try:
+        partner = get_link(driver, source, sub_id, cache)
+    except Exception as error:
+        logger.warning("Ошибка Travelpayouts: %s", type(error).__name__)
+        return None
+    return partner if partner and partner != source else None
+
+
+def convert_collection_urls(driver, items: List[Tuple], cache: Dict, get_link, statuses) -> List[Tuple[int, str, str]]:
     """
     Конвертирует URL в партнёрские ссылки.
     Возвращает список (index, formatted_line, partner_url or "ЦЕНА НЕ УКАЗАНА")
     """
     results = []
     for idx, (index, city, country, nights, adults, new_date_range, price, meal, original_url) in enumerate(items, 1):
+        if stop_requested():
+            break
         logger.info(f"\n[{idx}/{len(items)}] Обработка подборки #{index}")
         logger.info(f"Город: {city}, Страна: {country}")
         logger.info(f"Новая дата: {new_date_range}, Цена: {price if price > 0 else 'НЕ УКАЗАНА'}, Питание: {meal or 'не указано'}")
-        logger.info(f"URL: {original_url}")
-
         formatted_line = format_output_line(index, city, country, nights, adults, new_date_range, price, meal)
-        logger.info(f"Форматированная строка: {formatted_line}")
-
-        if price == 0:
-            logger.warning(f"Цена не указана, пропускаем конвертацию ссылки")
-            results.append((index, formatted_line, "ЦЕНА НЕ УКАЗАНА"))
-        else:
-            try:
-                sub_id = generate_sub_id_for_collection(city, country, new_date_range, price)
-            except Exception as e:
-                logger.warning(f"Ошибка генерации sub_id: {e}, используем fallback")
-                sub_id = generate_sub_id_fallback(city, country, price)
-
-            logger.info(f"Сгенерирован sub_id: {sub_id}")
-            partner_url = get_partner_link(driver, original_url, sub_id, cache)
-
-            if partner_url:
-                results.append((index, formatted_line, partner_url))
-                logger.info(f"✓ Получена партнёрская ссылка: {partner_url[:80]}...")
-            else:
-                logger.error(f"✗ Не удалось получить партнёрскую ссылку для {original_url}")
-                results.append((index, formatted_line, original_url))
+        try:
+            sub_id = generate_sub_id_for_collection(city, country, new_date_range, price)
+        except ValueError:
+            sub_id = generate_sub_id_fallback(city, country, price)
+        partner_url = convert_link(driver, original_url, sub_id, cache, get_link)
+        statuses.append({"key": str(index), "source_url": original_url, "partner_url": partner_url,
+                         "status": "CONVERTED" if partner_url else "CONVERSION_ERROR"})
+        results.append((index, formatted_line, partner_url or original_url))
+        logger.info("Сохранён #%s: %s", index, statuses[-1]["status"])
 
         if idx < len(items):
             # Небольшая пауза между подборками, чтобы не долбить сервис
@@ -99,11 +92,12 @@ def convert_collection_urls(driver, items: List[Tuple], cache: Dict) -> List[Tup
 
     return results
 
-def save_results(results: List[Tuple[int, str, str]], output_dir: Path) -> Path:
+def save_results(results: List[Tuple[int, str, str]], output_dir: Path, output_file=None) -> Path:
     """Сохраняет результаты в файл"""
     output_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    output_file = output_dir / f"collection_{timestamp}.txt"
+    output_file = output_file or output_dir / f"collection_{timestamp}.txt"
+    output_file.parent.mkdir(parents=True, exist_ok=True)
 
     with open(output_file, "w", encoding="utf-8") as f:
         for index, formatted_line, url in results:
@@ -119,7 +113,8 @@ def save_results(results: List[Tuple[int, str, str]], output_dir: Path) -> Path:
 
 
 
-def run_hotel_city_converter_mode(input_file: Path, driver, cache: Dict) -> Path:
+def run_hotel_city_converter_mode(input_file: Path, driver, cache: Dict, get_link, statuses,
+                                  output_file=None, retry_keys=None) -> Path:
     """Обрабатывает файл hotel_cities_*.txt и заменяет ссылки на партнёрские."""
     logger.info(f"Обработка файла отелей: {input_file}")
 
@@ -128,24 +123,32 @@ def run_hotel_city_converter_mode(input_file: Path, driver, cache: Dict) -> Path
 
     hotel_name = extract_hotel_name_from_file(lines)
     # Ограничиваем длину названия отеля в sub_id, чтобы не превысить лимиты
-    hotel_name_lat = transliterate(hotel_name)[:30]
+    hotel_number = 1
 
     output_lines = []
     processed_count = 0
 
     for line in lines:
+        header = re.fullmatch(r"Отель\s+(\d+):\s*(.+)", line)
+        if header:
+            hotel_number = int(header[1])
+            hotel_name = header[2]
         parsed = parse_hotel_city_line(line)
         if parsed:
             idx, city, price, url = parsed
-            if price > 0 and url:
+            key = f"{hotel_number}:{idx}"
+            if price > 0 and url and not stop_requested() and (retry_keys is None or key in retry_keys):
                 city_lat = transliterate(city)
                 # Формат sub_id: город_отель_цена (например: moskva_semt_luna_beach_108446)
-                sub_id = f"{city_lat}_{hotel_name_lat}_{price}"
+                sub_id = f"{city_lat}_{transliterate(hotel_name)[:30]}_{price}"
                 sub_id = re.sub(r'[^a-z0-9_]', '_', sub_id)
                 sub_id = re.sub(r'_+', '_', sub_id).strip('_')
 
                 logger.info(f"[{idx}] Конвертация: {city} | Цена: {price} | sub_id: {sub_id}")
-                partner_url = get_partner_link(driver, url, sub_id, cache)
+                partner_url = convert_link(driver, url, sub_id, cache, get_link)
+                statuses.append({"key": key, "status": "CONVERTED" if partner_url else "CONVERSION_ERROR",
+                                 "source_url": url, "partner_url": partner_url})
+                logger.info("Сохранён #%s: %s", idx, statuses[-1]["status"])
 
                 if partner_url:
                     new_line = f"{idx}. {city} - от {price} р | {partner_url}"
@@ -154,7 +157,7 @@ def run_hotel_city_converter_mode(input_file: Path, driver, cache: Dict) -> Path
                     logger.info(f"✓ Получена партнёрская ссылка")
                     time.sleep(random.uniform(1.0, 2.0))  # Защита от частых запросов
                 else:
-                    logger.error(f"✗ Не удалось получить ссылку для {url}")
+                    logger.error("Не удалось получить ссылку для записи %s", key)
                     output_lines.append(line)  # Оставляем оригинал при ошибке
             else:
                 output_lines.append(line)  # NO_RESULTS или нет URL
@@ -164,7 +167,8 @@ def run_hotel_city_converter_mode(input_file: Path, driver, cache: Dict) -> Path
     # Сохранение результата
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    output_file = OUTPUT_DIR / f"hotel_cities_PARTNERS_{timestamp}.txt"
+    output_file = output_file or OUTPUT_DIR / f"hotel_cities_PARTNERS_{timestamp}.txt"
+    output_file.parent.mkdir(parents=True, exist_ok=True)
 
     with open(output_file, "w", encoding="utf-8") as f:
         f.write("\n".join(output_lines))
@@ -176,84 +180,90 @@ def run_hotel_city_converter_mode(input_file: Path, driver, cache: Dict) -> Path
 # КОНЕЦ НОВЫХ ФУНКЦИЙ
 # ============================================================
 
-def main():
-    parser = argparse.ArgumentParser(description="Конвертация ссылок из collection_urls2.txt в партнёрские")
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Конвертация ссылок из collection_urls.txt в партнёрские")
     parser.add_argument("--force-login", action="store_true", help="Принудительный вход (игнорировать куки)")
-    parser.add_argument("--input", "-i", help="Путь к файлу (по умолчанию configs/collection_urls2.txt или последний hotel_cities_*.txt)")
+    parser.add_argument("--manual-login", action="store_true", help="Открыть форму для ручного входа в Travelpayouts")
+    parser.add_argument("--wait-for-browser-login", action="store_true", help="Дождаться входа в Chrome без консольного Enter")
+    parser.add_argument("--input", "-i", type=Path, help="Входной TXT с результатами поиска")
     parser.add_argument("--hotel-mode", action="store_true", help="Режим конвертации файлов hotel_cities_*.txt")
-    args = parser.parse_args()
-
-    # Простое предупреждение по безопасности (без .env, как ты просил)
-    logger.warning("=== ВНИМАНИЕ БЕЗОПАСНОСТЬ ===")
-    logger.warning("Скрипт будет логиниться в Travelpayouts используя данные из configs/travelpayoutsSetup.txt")
-    logger.warning("Не давай доступ к этой папке другим людям и не коммить этот файл в git.")
-    logger.warning("DEBUG_MODE сейчас False — куки в дебаг не сохраняemos.")
-
+    parser.add_argument("--output", type=Path, help="Выходной TXT")
+    parser.add_argument("--retry", type=Path, help="JSON отчёт предыдущей конвертации того же входа")
+    parser.add_argument("--noninteractive", action="store_true", help="Вернуть ошибку, если вход требует участия пользователя")
+    args = parser.parse_args(argv)
+    if args.manual_login and args.noninteractive and not args.wait_for_browser_login:
+        parser.error("Для входа в Chrome без консоли добавьте --wait-for-browser-login")
+    driver = None
     try:
-        if args.hotel_mode:
-            # === НОВЫЙ РЕЖИМ: HOTEL CITIES ===
-            if args.input:
-                input_file = Path(args.input)
-            else:
-                # Автоматический поиск последнего необработанного файла hotel_cities_*.txt
-                files = sorted(OUTPUT_DIR.glob("hotel_cities_*.txt"))
-                files = [f for f in files if "PARTNERS" not in f.name]
-                if not files:
-                    logger.error("Не найдено файлов hotel_cities_*.txt для обработки")
-                    return
-                input_file = files[-1]
-                logger.info(f"Автоматически выбран последний файл: {input_file}")
-
-            init_selenium()
-            driver = browser.build_driver(eager=True)
-            try:
-                login(driver, force_login=args.force_login)
-                cache = {}
-                output_file = run_hotel_city_converter_mode(input_file, driver, cache)
-                logger.info(f"\n{'='*60}")
-                logger.info(f"Готово! Результат сохранён: {output_file}")
-                logger.info(f"{'='*60}")
-            except Exception as e:
-                logger.error(f"Ошибка в процессе конвертации отелей: {e}", exc_info=True)
-                if DEBUG_MODE:
-                    save_debug_pack(driver, "critical_hotel")
-            finally:
-                driver.quit()
-
+        if args.input:
+            input_file = args.input
+        elif args.hotel_mode:
+            files = sorted(p for p in OUTPUT_DIR.glob("hotel_cities_*.txt") if "PARTNERS" not in p.name)
+            if not files:
+                raise ValueError("Не найден входной файл гостиничного поиска")
+            input_file = files[-1]
         else:
-            # === СТАРЫЙ РЕЖИМ: COLLECTION (НЕ ТРОНУТ) ===
-            input_file = Path(args.input) if args.input else INPUT_FILE
-
-            logger.info(f"Чтение файла: {input_file}")
+            input_file = INPUT_FILE
+        if args.output and (args.output.suffix.lower() != ".txt" or args.output.resolve() == input_file.resolve()):
+            raise ValueError("Укажите отдельный выходной файл с расширением .txt")
+        source_digest = sha256(input_file.read_bytes()).hexdigest()
+        keys = None
+        if args.retry:
+            previous = json.loads(args.retry.read_text(encoding="utf-8"))
+            if (previous["input"] != str(input_file.resolve()) or previous["hotel_mode"] != args.hotel_mode
+                    or previous.get("source_sha256") != source_digest):
+                raise ValueError("Отчёт повторной обработки относится к другому входу или режиму")
+            keys = {item["key"] for item in previous["records"] if item["status"] == "CONVERSION_ERROR"}
+            if not keys:
+                raise ValueError("В отчёте нет неудачных записей")
+        if args.hotel_mode:
+            rows = input_file.read_text(encoding="utf-8").splitlines()
+            has_input = any(parsed and parsed[3] for parsed in map(parse_hotel_city_line, rows))
+        else:
             items = read_collection_urls_file(input_file)
-            if not items:
-                logger.error("Не найдено ни одной подборки для обработки")
-                return
+            if keys is not None:
+                items = [item for item in items if str(item[0]) in keys]
+            has_input = bool(items)
+        if not has_input:
+            logger.error("Нет URL для конвертации")
+            return 2
+        from link_converter import AuthorizationRequired, get_partner_link, login, manual_login
 
-            logger.info(f"Найдено подборок: {len(items)}")
-            init_selenium()
-            driver = browser.build_driver(eager=True)
-            logger.debug("Драйвер создан (через browser.build_driver)")
-
+        init_selenium()
+        driver = browser.build_driver(eager=True)
+        try:
+            if args.manual_login:
+                manual_login(driver, wait_for_browser=args.wait_for_browser_login)
+            else:
+                login(driver, force_login=args.force_login, interactive=not args.noninteractive)
+        except AuthorizationRequired as error:
+            logger.error("Требуется ручной вход Travelpayouts: %s", error)
+            return 3
+        statuses = []
+        if args.hotel_mode:
+            output_file = run_hotel_city_converter_mode(input_file, driver, {}, get_partner_link, statuses,
+                                                        args.output, keys)
+        else:
+            results = convert_collection_urls(driver, items, {}, get_partner_link, statuses)
+            output_file = save_results(results, OUTPUT_DIR, args.output)
+        report_path = output_file.with_suffix(".json")
+        report_path.write_text(json.dumps({"input": str(input_file.resolve()), "hotel_mode": args.hotel_mode,
+                                           "source_sha256": source_digest,
+                                           "records": statuses}, ensure_ascii=False, indent=2), encoding="utf-8")
+        succeeded = sum(row["status"] == "CONVERTED" for row in statuses)
+        logger.info("Партнёрских ссылок: %s из %s. Статусы: %s", succeeded, len(statuses), report_path)
+        return 130 if stop_requested() else (0 if statuses and succeeded == len(statuses) else 2)
+    except Exception as error:
+        logger.error("Конвертация не завершена: %s", type(error).__name__)
+        if isinstance(error, ValueError):
+            logger.error("%s", error)
+        return 2
+    finally:
+        if driver is not None:
             try:
-                login(driver, force_login=args.force_login)
-                cache = {}
-                results = convert_collection_urls(driver, items, cache)
-                output_file = save_results(results, OUTPUT_DIR)
-                logger.info(f"\n{'='*60}")
-                logger.info(f"Готово! Успешно обработано: {len(results)}/{len(items)} подборок")
-                logger.info(f"Результат сохранён: {output_file}")
-                logger.info(f"{'='*60}")
-            except Exception as e:
-                logger.error(f"Ошибка в процессе конвертации: {e}", exc_info=True)
-                if DEBUG_MODE:
-                    save_debug_pack(driver, "critical")
-            finally:
                 driver.quit()
-
-    except Exception as e:
-        logger.error(f"Критическая ошибка: {e}", exc_info=True)
-        input("\nНажмите Enter для выхода...")
+            except Exception as error:
+                logger.warning("Не удалось закрыть браузер: %s", type(error).__name__)
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

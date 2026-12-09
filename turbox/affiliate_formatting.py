@@ -79,24 +79,25 @@ def parse_russian_date(date_str: str, today: Optional[date] = None) -> str:
 
 
 def parse_collection_line(line: str) -> Optional[Tuple[int, str, str, str, str, str, int, str]]:
-    match = re.match(
-        r"^(\d+)\.\s+([^,]+),\s+([^,]+),\s+(?:\d+\.\d+\.\d+(?:-\d+\.\d+\.\d+)?),\s+ночей:(\d+(?:-\d+)?),\s+взрослых:(\d+)\s+\(Новая дата\s+(.+?)(?:\s+\|\s+от\s+(\d+))?(?:\s+\|\s+([^)]+))?\)$",
-        line,
+    match = re.fullmatch(
+        r"(\d+)\.\s+([^,]+),\s+([^,]+),\s+(\d+\.\d+\.\d+(?:-\d+\.\d+\.\d+)?),"
+        r"\s+ночей:(\d+(?:-\d+)?),\s+взрослых:(\d+)(?:\s+\((.*)\))?", line.strip()
     )
     if not match:
         logger.warning("Не удалось распарсить строку: %s", line)
         return None
 
-    return (
-        int(match.group(1)),
-        match.group(2).strip(),
-        match.group(3).strip(),
-        match.group(4).strip(),
-        match.group(5).strip(),
-        match.group(6).strip(),
-        int(match.group(7)) if match.group(7) else 0,
-        match.group(8).strip() if match.group(8) else "",
-    )
+    index, city, country, dates, nights, adults, details = match.groups()
+    price = 0
+    meals = []
+    for token in re.split(r"\s+\|\s+", details or ""):
+        if token.startswith("Новая дата "):
+            dates = token.removeprefix("Новая дата ").strip() or dates
+        elif amount := re.fullmatch(r"от\s+(\d+(?:\s+\d+)*)", token):
+            price = int(re.sub(r"\s+", "", amount[1]))
+        elif token:
+            meals.append(token)
+    return int(index), city.strip(), country.strip(), nights, adults, dates, price, " | ".join(meals)
 
 
 def format_output_line(
@@ -143,7 +144,7 @@ def generate_sub_id_fallback(city: str, country: str, price: int) -> str:
 
 def parse_hotel_city_line(line: str) -> Optional[Tuple[int, str, int, str]]:
     match = re.match(
-        r"^(\d+)\.\s+(.*?)\s*-\s*(от\s+[\d\s\xa0]+р|NO_RESULTS)(?:\s*\|\s*(https?://.*))?$",
+        r"^(\d+)\.\s+(.*?)\s+-\s+(от\s+[\d\s\xa0]+р|NO_RESULTS|REQUEST_ERROR|PRICE_PARSE_ERROR)(?:\s*\|\s*(https?://.*))?$",
         line.strip(),
     )
     if not match:
@@ -154,7 +155,7 @@ def parse_hotel_city_line(line: str) -> Optional[Tuple[int, str, int, str]]:
     price_str = match.group(3).strip()
     url = match.group(4).strip() if match.group(4) else ""
 
-    if price_str == "NO_RESULTS" or not url:
+    if not url:
         return idx, city, 0, ""
 
     price_match = re.search(r"(\d+)", price_str.replace(" ", "").replace("\xa0", ""))

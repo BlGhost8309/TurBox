@@ -1,4 +1,5 @@
 import importlib
+import os
 from typing import Any
 
 webdriver: Any = None
@@ -39,7 +40,7 @@ def build_driver(headless: bool = False, page_load_strategy: str = "normal", eag
     ChromeOptions = importlib.import_module("selenium.webdriver").ChromeOptions
     options = ChromeOptions()
 
-    if headless:
+    if headless or os.getenv("TURBOX_HEADLESS") == "1":
         options.add_argument("--headless=new")
         options.add_argument("--disable-gpu")
 

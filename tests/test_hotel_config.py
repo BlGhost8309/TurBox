@@ -26,8 +26,8 @@ class HotelConfigTests(unittest.TestCase):
     def test_read_hotel_urls_ignores_comments(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "hotels.txt"
-            path.write_text("# comment\nhttps://example.test/hotel\n\n", encoding="utf-8")
-            self.assertEqual(read_hotel_urls_config(path), ["https://example.test/hotel"])
+            path.write_text("# comment\nhttps://www.onlinetours.ru/oteli/turkey/example\n\n", encoding="utf-8")
+            self.assertEqual(read_hotel_urls_config(path), ["https://www.onlinetours.ru/oteli/turkey/example"])
 
     def test_read_departure_cities_preserves_order(self):
         with tempfile.TemporaryDirectory() as temp_dir:

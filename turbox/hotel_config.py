@@ -1,24 +1,50 @@
 """Site-independent helpers for hotel-by-city mode."""
 from __future__ import annotations
 
-from datetime import datetime
+import logging
+from datetime import date, datetime
 from pathlib import Path
 from typing import Dict, List
 from urllib.parse import parse_qs, urlparse
 
 from turbox.paths import CONFIG_DIR
 
+logger = logging.getLogger(__name__)
 
-def read_hotel_urls_config(path: Path = CONFIG_DIR / "hotel_urls.txt") -> List[str]:
+
+def validate_hotel_url(url: str, *, earliest: date | None = None) -> None:
+    parsed = urlparse(url)
+    if (parsed.scheme not in {"http", "https"} or parsed.netloc.lower() not in
+            {"onlinetours.ru", "www.onlinetours.ru"} or not parsed.path.startswith("/oteli/")
+            or not parsed.path.removeprefix("/oteli/").strip("/")):
+        raise ValueError("Укажите ссылку OnlineTours на конкретный отель (/oteli/…)")
+    params = parse_qs(parsed.query, keep_blank_values=True)
+    adults = int(params.get("adults", ["2"])[0])
+    kids = int(params.get("kids", ["0"])[0])
+    ages = [int(age) for age in params.get("kids_ages[]", []) if age]
+    if adults < 1 or kids < 0 or len(ages) != kids or any(not 0 <= age < 18 for age in ages):
+        raise ValueError("Некорректный состав туристов в URL отеля")
+    nights = [int(params[k][0]) for k in ("duration_from", "duration_to") if k in params]
+    if nights and (min(nights) < 1 or nights != sorted(nights)):
+        raise ValueError("Некорректный диапазон ночей в URL отеля")
+    dates = [date.fromisoformat(params[k][0]) for k in ("start_from", "start_to") if k in params]
+    if (dates and dates != sorted(dates)) or (earliest is not None and (not dates or dates[0] < earliest)):
+        raise ValueError("Для поиска по отелю укажите актуальные даты по порядку в URL")
+
+def read_hotel_urls_config(path: Path = CONFIG_DIR / "hotel_urls.txt", *, earliest: date | None = None) -> List[str]:
     if not path.exists():
         raise FileNotFoundError(f"Не найден {path}")
 
     urls: List[str] = []
-    for raw in path.read_text(encoding="utf-8").splitlines():
+    for row, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        if line.startswith("http"):
+        try:
+            validate_hotel_url(line, earliest=earliest)
+        except ValueError as error:
+            raise ValueError(f"Ссылка на отель, строка {row}: {error}") from error
+        if line not in urls:
             urls.append(line)
 
     if not urls:
@@ -26,14 +52,23 @@ def read_hotel_urls_config(path: Path = CONFIG_DIR / "hotel_urls.txt") -> List[s
     return urls
 
 
-def read_departure_cities(path: Path = CONFIG_DIR / "departure_cities.txt") -> List[str]:
+def read_departure_cities(path: Path = CONFIG_DIR / "departure_cities.txt", *, unique: bool = False) -> List[str]:
     if not path.exists():
         raise FileNotFoundError(f"Не найден {path}")
-    return [
+    cities = [
         line.strip()
         for line in path.read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.strip().startswith("#")
     ]
+    if not unique:
+        return cities
+    distinct = {}
+    for city in cities:
+        if city.casefold() in distinct:
+            logger.warning("Пропущен повтор города: %s", city)
+        else:
+            distinct[city.casefold()] = city
+    return list(distinct.values())
 
 
 def parse_hotel_params_from_url(url: str) -> Dict[str, object]:

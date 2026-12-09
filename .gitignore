@@ -35,3 +35,6 @@ _temp/
 smoke_output/
 # Generated search requests
 configs/url_generation_config.txt
+
+# Local web application and research data
+/local_workspace/

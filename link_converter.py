@@ -9,6 +9,8 @@ import os
 import json
 import argparse
 import logging
+from urllib.parse import urlsplit
+from turbox.jobs import stop_requested
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -49,7 +51,7 @@ console_handler.setFormatter(log_fmt)
 console_handler.setLevel(logging.INFO)
 
 # Файл
-file_handler = logging.FileHandler(DEBUG_DIR / "debug_link_converter.log", mode="w", encoding="utf-8")
+file_handler = logging.FileHandler(DEBUG_DIR / "debug_link_converter.log", mode="a", encoding="utf-8", delay=True)
 file_handler.setFormatter(log_fmt)
 file_handler.setLevel(logging.DEBUG)
 
@@ -62,6 +64,10 @@ COOKIES_FILE = DATA_DIR / "travelpayouts_cookies.pkl"
 CREDENTIALS_FILE = CONFIG_DIR / "travelpayoutsSetup.txt"
 LOGIN_URL = "https://passport.travelpayouts.com/?client_id=b0e02fcc-0ab4-4b2c-a164-742762783a4e&response_type=code&redirect_uri=https%3A%2F%2Fapp.travelpayouts.com%2Fapi%2Fauth%2Fcallback&locale=en"
 TOOLS_URL = "https://app.travelpayouts.com/tools/links/recent?source=183635"
+
+
+class AuthorizationRequired(RuntimeError):
+    pass
 
 def save_debug_pack(driver, step_name: str):
     """Сохраняет скриншот, HTML, мету и куки для отладки."""
@@ -211,15 +217,33 @@ def _is_logged_in(driver):
         return False
 
 def _has_captcha(driver):
-    """Проверка наличия капчи на странице."""
-    src = driver.page_source.lower()
-    if "captcha" in src or "recaptcha" in src:
-        return True
-    if driver.find_elements(By.XPATH, "//iframe[contains(@src, 'recaptcha')]"):
-        return True
-    return False
+    """Ищет видимый интерактивный challenge, игнорируя фоновые скрипты и бейджи."""
+    challenges = driver.find_elements(By.CSS_SELECTOR,
+        'iframe[src*="/bframe"], iframe[src*="hcaptcha"][title*="challenge"], '
+        'iframe[src*="smartcaptcha"][title*="challenge"], [role="dialog"][class*="captcha"]')
+    return any(element.is_displayed() for element in challenges)
 
-def manual_login(driver):
+MANUAL_LOGIN_TIMEOUT = 600
+
+
+def wait_for_user_login(driver, timeout=MANUAL_LOGIN_TIMEOUT):
+    """Оставляет окно открытым, пока пользователь завершает вход или отменяет операцию."""
+    original_window = driver.current_window_handle
+
+    def completed(page):
+        if stop_requested():
+            raise AuthorizationRequired("Ручной вход отменён")
+        if original_window not in page.window_handles:
+            raise AuthorizationRequired("Окно ручного входа закрыто")
+        return urlsplit(page.current_url).hostname == "app.travelpayouts.com"
+
+    try:
+        WebDriverWait(driver, timeout, poll_frequency=0.5).until(completed)
+    except TimeoutException as error:
+        raise AuthorizationRequired("Время ожидания ручного входа истекло. Запустите вход повторно.") from error
+
+
+def manual_login(driver, *, wait_for_browser=False):
     logger.info("Режим ручного входа...")
     driver.get(LOGIN_URL)
     WebDriverWait(driver, 8).until(EC.presence_of_element_located((By.TAG_NAME, "body")))
@@ -227,8 +251,14 @@ def manual_login(driver):
     if DEBUG_MODE:
         save_debug_pack(driver, "manual_page")
 
-    print("\n[ВНИМАНИЕ] Войдите вручную в открывшемся окне. После входа нажмите Enter...\n", flush=True)
-    input()
+    if wait_for_browser:
+        print(f"Ожидается ручной вход Travelpayouts. Войдите в открывшемся Chrome в течение "
+              f"{MANUAL_LOGIN_TIMEOUT // 60} минут.", flush=True)
+        wait_for_user_login(driver)
+        print("Ручной вход Travelpayouts подтверждён.", flush=True)
+    else:
+        print("\n[ВНИМАНИЕ] Войдите вручную в открывшемся окне. После входа нажмите Enter...\n", flush=True)
+        input()
 
     if _is_logged_in(driver):
         logger.info("Ручной вход OK")
@@ -239,9 +269,9 @@ def manual_login(driver):
         if _wait_tools(driver, 8):
             save_cookies(driver)
         else:
-            logger.error("Не удалось открыть инструменты")
+            raise AuthorizationRequired("Ручной вход не подтверждён")
 
-def auto_login(driver, email, password, force_login=False):
+def auto_login(driver, email, password, force_login=False, interactive=True):
     # 1. Быстрая проверка: вдруг уже залогинены
     if not force_login:
         driver.get(TOOLS_URL)
@@ -278,39 +308,50 @@ def auto_login(driver, email, password, force_login=False):
     pwd_input = driver.find_element(browser.By.XPATH, "//input[@data-testid='password']")
     human_type(pwd_input, password)
     driver.find_element(browser.By.XPATH, "//button[@data-testid='auth_form_submit']").click()
-    time.sleep(1)
-
-    # Капча
-    if "captcha" in driver.page_source.lower() or driver.find_elements(browser.By.XPATH, "//iframe[contains(@src, 'recaptcha')]"):
-        logger.warning("Капча! Решите и нажмите Enter.")
-        print("\n[ВНИМАНИЕ] Решите капчу, затем Enter...\n", flush=True)
-        input()
-        print("\n[DEBUG] ✓ Enter получен. Перехожу на инструменты.\n", flush=True)
-        driver.get(TOOLS_URL)
-        time.sleep(2)
-    else:
-        # Если капчи нет, пробуем дождаться редиректа, иначе фолбэк
-        try:
-            browser.WebDriverWait(driver, 10).until(lambda d: "app.travelpayouts.com/tools" in d.current_url)
-        except browser.TimeoutException:
-            driver.get(TOOLS_URL)
-            time.sleep(2)
-
-    # Финальная проверка
     try:
-        browser.WebDriverWait(driver, 15).until(browser.EC.presence_of_element_located((browser.By.ID, "brand-tools-link-input")))
-        logger.info("Вход выполнен")
-        save_cookies(driver)
+        browser.WebDriverWait(driver, 15).until(
+            lambda page: urlsplit(page.current_url).hostname == "app.travelpayouts.com" or _has_captcha(page))
     except browser.TimeoutException:
-        logger.error("Не удалось попасть на страницу инструментов. Проверьте логин/пароль.")
-        raise
+        pass
+    if urlsplit(driver.current_url).hostname != "app.travelpayouts.com":
+        message = ("Появилась видимая CAPTCHA" if _has_captcha(driver)
+                   else "Автоматический вход не подтверждён")
+        if not interactive:
+            raise AuthorizationRequired(message)
+        print(f"\n{message}. Завершите вход в этом окне, затем нажмите Enter.\n", flush=True)
+        input()
+    driver.get(TOOLS_URL)
+    if not _wait_tools(driver, 15):
+        raise AuthorizationRequired("Инструмент Travelpayouts недоступен после входа")
+    logger.info("Вход выполнен")
+    save_cookies(driver)
 
-def login(driver, force_login=False):
+def login(driver, force_login=False, interactive=True):
     email, password, human_input = load_credentials()
     if human_input:
+        if not interactive:
+            raise AuthorizationRequired("Настроен ручной вход")
         manual_login(driver)
     else:
-        auto_login(driver, email, password, force_login)
+        auto_login(driver, email, password, force_login, interactive)
+
+
+PARTNER_ROW_SELECTOR = 'tr[data-testid^="brand-tools-link-"]'
+
+
+def matching_new_partner_links(driver, previous_rows, sub_id, source_url):
+    links = set()
+    for row in driver.find_elements(By.CSS_SELECTOR, PARTNER_ROW_SELECTOR):
+        if row.get_attribute("data-testid") in previous_rows:
+            continue
+        tags = row.find_elements(By.CSS_SELECTOR, '[data-testid="brand-tools-link-subId"]')
+        if not tags or tags[0].text.strip() != sub_id.strip():
+            continue
+        titles = row.find_elements(By.CSS_SELECTOR, '[data-testid="brand-tools-link-title"]')
+        if titles and (value := titles[0].text.strip()).startswith("https://") and value != source_url:
+            links.add(value)
+    return links
+
 
 def get_partner_link(driver, book_url: str, sub_id: str, cache: Dict[str, str]) -> Optional[str]:
     cache_key = f"{book_url}|{sub_id}"
@@ -341,40 +382,36 @@ def get_partner_link(driver, book_url: str, sub_id: str, cache: Dict[str, str]) 
 
     generate_btn = driver.find_element(browser.By.XPATH, "//button[@data-testid='brand-tools-submit']")
 
-    # УНИВЕРСАЛЬНЫЙ ПОДХОД: запоминаем количество ссылок до генерации
-    links_before = driver.find_elements(browser.By.XPATH, "//div[@data-testid='brand-tools-link-title']")
-    count_before = len(links_before)
+    previous_rows = {row.get_attribute("data-testid")
+                     for row in driver.find_elements(By.CSS_SELECTOR, PARTNER_ROW_SELECTOR)}
 
     generate_btn.click()
 
-    # Ждём появления НОВОЙ ссылки (не по классу строки, а по data-testid)
+    # Список пополняется при фоновой загрузке истории. Учитываем только новую строку
+    # с нужной партнёрской меткой. Повторный клик может создать дубликат.
     try:
-        browser.WebDriverWait(driver, 15).until(
-            lambda d: len(d.find_elements(browser.By.XPATH, "//div[@data-testid='brand-tools-link-title']")) > count_before
-        )
+        added = browser.WebDriverWait(driver, 8).until(
+            lambda page: matching_new_partner_links(page, previous_rows, sub_id, book_url))
     except browser.TimeoutException:
-        generate_btn.click()
+        # История может отставать от сохранения на сервере. Обновляем страницу
+        # один раз, не нажимая повторно кнопку генерации.
+        driver.refresh()
         try:
-            browser.WebDriverWait(driver, 15).until(
-                lambda d: len(d.find_elements(browser.By.XPATH, "//div[@data-testid='brand-tools-link-title']")) > count_before
-            )
+            added = browser.WebDriverWait(driver, 12).until(
+                lambda page: matching_new_partner_links(page, previous_rows, sub_id, book_url))
         except browser.TimeoutException:
-            logger.error(f"Нет новой ссылки для {book_url}")
+            logger.error("Travelpayouts не показал новую ссылку с ожидаемой меткой")
             return None
 
-    time.sleep(0.5)
-    # Берём ПЕРВУЮ ссылку в списке (она будет самой свежей)
-    link_divs = driver.find_elements(browser.By.XPATH, "//div[@data-testid='brand-tools-link-title']")
-    if not link_divs:
+    if len(added) != 1:
+        logger.error("Travelpayouts вернул несколько новых ссылок. Соответствие запросу неоднозначно")
         return None
-
-    # Берём самую новую (первую в списке)
-    partner_link = link_divs[0].text.strip()
-    if not partner_link.startswith("http"):
+    partner_link = next(iter(added))
+    if partner_link == book_url:
         return None
 
     cache[cache_key] = partner_link
-    logger.info(f"Ссылка: {book_url} -> {partner_link}")
+    logger.info("Получена новая партнёрская ссылка")
     return partner_link
 
 def process_file(file_path: Path, driver, cache: Dict[str, str]) -> None:

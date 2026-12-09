@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Sequence
 
+from turbox.search_config import parse_config_links
+
 
 def load_query_templates(path: Path) -> List[Dict[str, Any]]:
     """Load and minimally validate query templates from JSON."""
@@ -44,8 +46,8 @@ def generate_query_groups(templates: Sequence[Dict[str, Any]]) -> List[List[str]
         filters = "" if filters_value is None else str(filters_value).strip()
         queries: List[str] = []
 
-        for city in template["cities"]:
-            for country in template["countries"]:
+        for city in dict.fromkeys(city.strip() for city in template["cities"]):
+            for country in dict.fromkeys(country.strip() for country in template["countries"]):
                 query = (
                     f"{city.strip()}|{country.strip()}|{date_range}"
                     f"|ночей:{nights}|взрослых:{adults}"
@@ -88,6 +90,7 @@ def update_search_config(json_path: Path, output_path: Path) -> int:
     """Generate requests and atomically update the working search config."""
     templates = load_query_templates(json_path)
     groups = generate_query_groups(templates)
+    parse_config_links({"ЗАПРОСЫ": [line for group in groups for line in group]})
     existing_text = output_path.read_text(encoding="utf-8") if output_path.exists() else ""
     rendered = render_search_config(existing_text, groups)
 
