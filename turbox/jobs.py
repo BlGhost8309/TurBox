@@ -42,7 +42,9 @@ class Jobs:
         self.active = None
         for state in self.list():
             if state["status"] in {"queued", "running", "stopping"}:
-                self.update(self.directory(state["id"]), status="interrupted", finished=now())
+                path = self.directory(state["id"])
+                (path / "stop").touch()
+                self.update(path, status="interrupted", reason="interrupted", finished=now())
 
     def directory(self, key):
         if not re.fullmatch(r"[0-9a-f]{32}", key):
@@ -135,6 +137,14 @@ class Jobs:
         finally:
             with self.guard:
                 try:
-                    self.update(path, status="stopped" if marker.exists() else status, finished=now())
+                    state = read_json(path / "job.json")
+                    final = ("interrupted" if state["status"] == "interrupted" else
+                             "stopped" if marker.exists() else status)
+                    changes = {}
+                    if state.get("kind") == "research":
+                        from turbox.research_results import finish_reason
+
+                        changes["reason"] = finish_reason(path, final)
+                    self.update(path, status=final, finished=now(), **changes)
                 finally:
                     self.active = None

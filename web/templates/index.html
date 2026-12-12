@@ -15,9 +15,11 @@
 <section id="search"><h2>Поиск туров</h2><p>Задайте условия для одной или нескольких групп. TurBox сформирует очередь по городам и направлениям.</p>
 <form id="search-form"><div class="toolbar"><label>Сохранённый шаблон<select id="profile-list"><option value="">Выберите шаблон</option></select></label>
 <label>Имя шаблона<input id="profile-name" maxlength="80"></label><button type="button" data-action="profile">Сохранить шаблон</button></div>
+<div class="toolbar search-actions"><button type="button" data-preview="search">Предпросмотр очереди</button><button type="submit" class="primary">Запустить поиск</button></div>
+<p id="past-dates" class="warning" role="status" hidden></p>
 <div id="groups"></div><button type="button" data-action="group">Добавить группу</button>
 <div class="flags"><label><input id="cheapest" type="checkbox"> Искать более выгодную дату</label> <label><input id="convert" type="checkbox"> Сразу конвертировать ссылки</label></div>
-<div class="toolbar"><button type="button" data-preview="search">Предпросмотр очереди</button><button type="submit" class="primary">Запустить поиск</button></div></form>
+</form>
 <pre id="search-preview" hidden></pre></section>
 <section id="hotel" hidden><h2>Гостиничный режим</h2><p>Сравните предложения по конкретным отелям для нескольких городов вылета. Поиск откроет окно Chrome.</p>
 <form id="hotel-form"><div class="grid"><label>Ссылки на отели OnlineTours<textarea id="hotel-urls" rows="6" required></textarea></label><label>Города вылета<textarea id="hotel-cities" rows="6" required></textarea></label></div>
@@ -27,24 +29,43 @@
 <section id="research" hidden><h2>Сбор отзывов</h2>
 <p>Для автоматизированного сбора требуется разрешение источника. <a href="https://tophotels.ru/about/terms" rel="noreferrer">Условия TopHotels</a></p>
 <form id="research-form"><label>Отели TopHotels, по одному на строку<textarea id="research-items" rows="7" required placeholder="Название, цена, ссылка или идентификатор"></textarea></label>
+<p>Примеры<br><code>Ulusoy Kemer Holiday Club 5* — 350000 ₽</code><br><code>https://tophotels.ru/hotel/al28032</code><br><code>al4837</code></p>
 <label>Импорт списка TXT, CSV или JSON<input id="research-file" type="file" accept=".txt,.csv,.json"></label>
-<div class="grid"><label>Отдых с<input name="stay_from" type="date"></label><label>Отдых до<input name="stay_to" type="date"></label><label>Публикация с<input name="published_from" type="date"></label><label>Публикация до<input name="published_to" type="date"></label><label>Месяцы отдыха (1–12, через запятую)<input name="months"></label><label>Лимит отзывов на отель<input name="limit" type="number" min="1" placeholder="Без ограничения"></label><label>Минимальная оценка<input name="rating_min" type="number" min="0" max="5" step="0.1"></label><label>Максимальная оценка<input name="rating_max" type="number" min="0" max="5" step="0.1"></label></div>
-<div class="flags"><label><input name="include_unknown" type="checkbox"> Включать неизвестные даты и оценки</label><label><input name="comments" type="checkbox"> Комментарии</label><label><input name="replies" type="checkbox"> Ответы отеля</label><label><input name="refresh" type="checkbox"> Обновить кэш</label></div>
+<div class="grid"><label>Отдых с<input name="stay_from" type="date"></label><label>Отдых до<input name="stay_to" type="date"></label><label>Публикация с<input name="published_from" type="date"></label><label>Публикация до<input name="published_to" type="date"></label><label>Лимит отзывов на отель<input name="limit" type="number" min="1" placeholder="Без ограничения"></label><label>Минимальная оценка<input name="rating_min" type="number" min="0" max="5" step="0.1"></label><label>Максимальная оценка<input name="rating_max" type="number" min="0" max="5" step="0.1"></label></div>
+<fieldset id="research-months" class="month-picker"><legend>Месяцы отдыха</legend></fieldset>
+<div class="flags"><label><input name="include_unknown_dates" type="checkbox"> Включать неизвестные даты</label><label><input name="include_unknown_ratings" type="checkbox"> Включать неизвестные оценки</label><label><input name="comments" type="checkbox"> Комментарии</label><label><input name="replies" type="checkbox"> Ответы отеля</label><label><input name="refresh" type="checkbox"> Обновить кэш</label></div>
 <div class="toolbar"><button type="button" data-preview="research">Проверить список</button><button class="primary">Запустить сбор</button></div></form><pre id="research-preview" hidden></pre></section>
 <section id="stats" hidden><h2>Статистика отелей</h2>
 <p>Рассчитайте статистику по сохранённым данным. Для знакомства с разделом доступна вымышленная выборка.</p>
 <button id="load-demo" type="button">Загрузить синтетический пример</button>
-<form id="stats-form"><label>Задание сбора<select id="stats-source" required></select></label><label>Отели для экспорта<select id="stats-hotels" multiple size="3"></select></label><div class="grid"><label>Месяц анализа<input id="analysis-month" type="number" min="1" max="12" placeholder="Все месяцы"></label><label>Месяцы отдыха (сезон)<input id="analysis-months" placeholder="6, 7, 8"></label><label>Отдых с<input id="analysis-from" type="date"></label><label>Отдых до<input id="analysis-to" type="date"></label><label>Публикация с<input id="analysis-published-from" type="date"></label><label>Публикация до<input id="analysis-published-to" type="date"></label><label>Оценка от<input id="analysis-min" type="number" min="0" max="5" step="0.1"></label><label>Оценка до<input id="analysis-max" type="number" min="0" max="5" step="0.1"></label><label>Категория туриста<input id="analysis-category"></label><label>Тематические группы по строкам<textarea id="analysis-words" rows="3" placeholder="бассейн, подогрев&#10;пляж, море"></textarea></label></div>
+<form id="stats-form"><label>Задание сбора<select id="stats-source" required></select></label><label>Отели для экспорта<select id="stats-hotels" multiple size="3"></select></label><fieldset id="analysis-months" class="month-picker"><legend>Месяцы отдыха</legend></fieldset><div class="grid"><label>Месяц для вывода Core<select id="analysis-month"><option value="">Не выделять</option></select></label><label>Отдых с<input id="analysis-from" type="date"></label><label>Отдых до<input id="analysis-to" type="date"></label><label>Публикация с<input id="analysis-published-from" type="date"></label><label>Публикация до<input id="analysis-published-to" type="date"></label><label>Оценка от<input id="analysis-min" type="number" min="0" max="5" step="0.1"></label><label>Оценка до<input id="analysis-max" type="number" min="0" max="5" step="0.1"></label><label>Категория туриста<input id="analysis-category"></label><label>Тематические группы по строкам<textarea id="analysis-words" rows="3" placeholder="бассейн, подогрев&#10;пляж, море"></textarea></label></div>
+<div class="flags"><label><input id="analysis-unknown-dates" type="checkbox"> Включать неизвестные даты</label><label><input id="analysis-unknown-ratings" type="checkbox"> Включать неизвестные оценки</label></div>
 <div class="flags"><label><input id="analysis-all" type="checkbox"> Совпадение всех групп</label><label><input id="analysis-comments" type="checkbox"> Искать в обсуждении</label><label><input id="analysis-fragments" type="checkbox"> Экспортировать фрагменты</label><label><input id="analysis-only" type="checkbox"> Только статистика</label></div><button class="primary">Рассчитать и экспортировать</button></form></section>
-<section id="jobs" hidden><h2>Результаты</h2><div class="job-layout"><div id="job-list"></div><article id="job-detail" aria-live="polite">Выберите задание для просмотра результатов.</article></div></section>
-<section id="settings" hidden><h2>Настройки</h2><form id="settings-form"><p id="result-dir"></p><p id="auth-status"></p><div class="flags"><label><input type="checkbox" id="headless"> Запускать Chrome без окна</label></div><div class="grid"><label>Сетевой таймаут, сек.<input id="timeout" type="number" min="1" max="120" required></label><label>Пауза TopHotels, сек.<input id="pause" type="number" min="1" max="30" step="0.1" required></label><label>Срок кэша карточек, сек.<input id="hotel_ttl" type="number" min="0" required></label><label>Срок кэша отзывов, сек.<input id="review_ttl" type="number" min="0" required></label></div><div class="toolbar"><button class="primary">Сохранить настройки</button></div></form></section>
+<section id="jobs" hidden><h2>Результаты</h2>
+<div class="toolbar" id="history-filters">
+  <label>Поиск по отелю<input type="search" id="history-query"></label>
+  <label>Тип задания<select id="history-kind"><option value="">Все типы</option></select></label>
+  <label>Состояние<select id="history-status"><option value="">Все состояния</option></select></label>
+</div>
+<div class="job-layout"><div id="job-list"></div><article id="job-detail">Выберите задание для просмотра результатов.</article></div>
+<section id="review-view" aria-labelledby="review-heading" hidden>
+  <div class="toolbar"><h3 id="review-heading"></h3><button type="button" id="reviews-close">Закрыть отзывы</button></div>
+  <div id="review-entries"></div>
+  <div class="toolbar"><button type="button" id="reviews-prev">Назад</button><span id="reviews-page"></span><button type="button" id="reviews-next">Далее</button></div>
+</section>
+</section>
+<section id="settings" hidden><h2>Настройки</h2><form id="settings-form"><p id="result-dir"></p><p id="auth-status"></p><div class="flags"><label><input type="checkbox" id="headless"> Запускать Chrome без окна</label></div><div class="grid"><label>Сетевой таймаут, сек.<input id="timeout" type="number" min="1" max="120" required></label><label>Пауза TopHotels, сек.<input id="pause" type="number" min="1" max="30" step="0.1" required></label><label>Срок кэша карточек, ч<input id="hotel_ttl" type="number" min="0" step="any" required></label><label>Срок кэша отзывов, ч<input id="review_ttl" type="number" min="0" step="any" required></label></div><div class="toolbar"><button class="primary">Сохранить настройки</button></div></form></section>
 </main>
-<template id="group-template"><fieldset><legend>Группа поиска</legend><div class="grid">
+<template id="group-template"><details class="search-group" open><summary>Группа поиска</summary><div class="grid">
 <label>Города вылета<textarea name="cities" rows="2" required></textarea></label><label>Направления<textarea name="countries" rows="2" required></textarea></label>
 <label>Дата начала<input name="from" type="date" required></label><label>Дата конца<input name="to" type="date"></label>
 <label>Ночей от<input name="nights_min" type="number" min="1" required></label><label>Ночей до<input name="nights_max" type="number" min="1"></label>
-<label>Состав туристов<select name="adults"><option value="2">2 взрослых, без детей</option></select></label><label>Рейтинг от<select name="rating"><option value="">Любой</option><option>5</option><option>6</option><option>7</option><option>8</option><option>9</option></select></label>
+<label>Состав туристов<select name="adults"><option value="2">2 взрослых, без детей</option></select></label><label>Минимум по шкале OnlineTours<select name="rating"><option value="">Любой</option><option>5</option><option>6</option><option>7</option><option>8</option><option>9</option></select><small>Пороги 5–9. В TopHotels оценки по шкале до 5.</small></label>
 <label>Цена от<input name="price_min" type="number" min="1"></label><label>Цена до<input name="price_max" type="number" min="1"></label>
-<label>Питание<select name="meal" multiple size="3"><option>Всё включено</option><option>Ультра всё включено</option><option>3-разовое</option><option>2-разовое</option><option>Завтраки</option></select></label>
-<label>Сортировка<select name="sort"><option>цена</option><option>популярность</option></select></label></div><button type="button" class="quiet" data-action="remove">Удалить группу</button></fieldset></template>
+<fieldset class="meal-options"><legend>Питание</legend>
+{% for meal in ["Всё включено", "Ультра всё включено", "3-разовое", "2-разовое", "Завтраки"] %}
+<label><input name="meal" type="checkbox" value="{{ meal }}"> {{ meal }}</label>
+{% endfor %}
+</fieldset>
+<label>Сортировка<select name="sort"><option>цена</option><option>популярность</option></select></label></div><button type="button" class="quiet" data-action="remove">Удалить группу</button></details></template>
 </body></html>

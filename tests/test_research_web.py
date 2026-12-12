@@ -166,7 +166,8 @@ class ResearchTests(unittest.TestCase):
             root = Path(directory)
             job = save_demo_job(root)
             for name, options, expected in (
-                ("full", {}, 3),
+                ("full", {"months": [8]}, 3),
+                ("one", {"hotel_ids": ["al1"], "months": [8]}, 1),
                 ("theme", {"hotel_ids": ["al1"], "groups": [["елка"]], "fragments": True}, 1),
                 ("stats", {"hotel_ids": ["al1"], "statistics_only": True}, 1),
             ):
@@ -181,6 +182,12 @@ class ResearchTests(unittest.TestCase):
                         self.assertTrue(manifest["parameters"]["synthetic"])
                         self.assertEqual(len(hotel_rows), expected)
                         self.assertEqual(len(manifest["hotels"]), expected)
+                        self.assertEqual(len(archive.namelist()), {"full": 26, "one": 12, "theme": 12, "stats": 10}[name])
+                        summary = archive.read("SUMMARY.md").decode("utf-8")
+                        if name == "one":
+                            contents, original = summary.split("## Состояние исходного задания по сбору")
+                            self.assertNotIn("Северный сад", contents)
+                            self.assertIn("Северный сад (вне выгрузки)", original)
                         all_stats = json.loads(archive.read("statistics.json"))
                         for hotel, collected in zip(manifest["hotels"], all_stats):
                             folder = hotel["directory"]

@@ -7,8 +7,11 @@ import json
 import re
 import unicodedata
 import zipfile
+from datetime import datetime
+from uuid import uuid4
 
 from turbox.jobs import now, write_json
+from turbox.research_results import FINISH_LABELS, hotel_reason
 
 MONTHS = ("Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август",
           "Сентябрь", "Октябрь", "Ноябрь", "Декабрь")
@@ -22,6 +25,8 @@ LABELS = {
     "access_restricted": "Доступ ограничен", "partial": "Неполный сбор", "stopped": "Остановлен",
     "synthetic_demo": "Синтетический пример", "ambiguous": "Требуется выбор отеля",
     "not_found": "Отель не найден", "error": "Ошибка", "success": "Завершён",
+    "repeated_parse_error": "Повторяющаяся ошибка разбора",
+    "repeated_network_error": "Повторяющаяся сетевая ошибка",
 }
 
 
@@ -31,7 +36,7 @@ def hotel_directory(name, identity):
 
 
 def label(value):
-    return LABELS.get(value, value)
+    return FINISH_LABELS.get(value, LABELS.get(value, value))
 
 
 def table(headers, rows):
@@ -74,6 +79,8 @@ def hotel_info_md(info, item, report):
 
 
 def md(value):
+    if isinstance(value, float):
+        return f"{value:.2f}"
     return str(value if value is not None else "—").replace("<", "&lt;").replace(">", "&gt;")
 
 
@@ -90,7 +97,9 @@ def review_md(review, fragments=False):
               ("Питание", review.get("food_rating")), ("Сервис", review.get("service_rating")),
               ("Размещение", review.get("accommodation_rating")), ("Категория", review.get("tourist_category")),
               ("Рекомендует", {True: "Да", False: "Нет"}.get(review.get("recommended"))),
-              ("Полный текст", "да" if review.get("text_complete") else "не подтверждён"))
+              ("Полный текст", "да" if review.get("text_complete") else {
+                  "absent": "отсутствие подтверждено", "extraction_error": "ошибка извлечения",
+              }.get(review.get("text_status"), "не подтверждён")))
     chunks = [f"## Отзыв {md(review['id'])}", md(review.get("title") or ""),
               *(f"- {label}: {md(value)}" for label, value in fields if value is not None)]
     if fragments:
@@ -107,7 +116,20 @@ def review_md(review, fragments=False):
     return "\n\n".join(chunks)
 
 
-def export(output, source_job, parameters, hotels, outcomes):
+def reviews_md(info, reviews, fragments=False):
+    return f"# {md(info['name'])}\n\nИсточник: {info['url']}\n\n" + "\n\n---\n\n".join(
+        review_md(row, fragments) for row in reviews)
+
+
+def archive_name(hotels, parameters):
+    single = len(hotels) == 1
+    title = hotels[0][1]["name"] if single else f"{len(hotels)}_Hotels"
+    safe = re.sub(r"[^\w]+", "_", unicodedata.normalize("NFKC", title)).strip("_")[:65] or "Hotel"
+    mode = "_Statistics" if parameters.get("statistics_only") else "_Fragments" if parameters.get("fragments") else "_Reviews"
+    return f"TurBox_{safe}{mode}_{datetime.now():%Y-%m-%d_%H%M}_{uuid4().hex[:12]}.zip"
+
+
+def export(output, source_job, parameters, hotels, outcomes, *, sidecars=True):
     manifest = {"format_version": 1, "job_id": source_job, "generated": now(),
                 "parameters": parameters, "sources": ["synthetic"] if parameters.get("synthetic") else ["https://tophotels.ru/"],
                 "outcomes": outcomes, "hotels": [], "files": []}
@@ -117,18 +139,23 @@ def export(output, source_job, parameters, hotels, outcomes):
     csv_out = csv.writer(csv_buffer, delimiter=";")
     csv_out.writerow(["Отель", "TopHotels ID", "Цена пользователя", "Валюта", "Официальный рейтинг", "Отзывов", "Статус", "Источник"])
     output.mkdir(parents=True, exist_ok=True)
-    archive_path = output / f"TurBox_Reviews_{source_job}.zip"
+    filename = "TurBox_Reviews_SYNTHETIC_DEMO.zip" if source_job == "SYNTHETIC_DEMO" else archive_name(hotels, parameters)
+    archive_path = output / filename
     stats_rows = []
     selection_scope = "statistics" if parameters.get("statistics_only") else ("fragments" if parameters.get("fragments") else "reviews")
     manifest["payload"] = selection_scope
     filters_applied = {key: value for key, value in parameters.items()
                        if key in {"groups", "match_all", "hotel_ids", "stay_from", "stay_to", "published_from",
                                   "published_to", "months", "rating_min", "rating_max", "category", "month",
-                                  "statistics_only", "fragments", "collection_filters"}
+                                  "statistics_only", "fragments", "collection_filters", "include_unknown",
+                                  "include_unknown_dates", "include_unknown_ratings", "include_comments"}
                        and value is not False and value not in (None, "", [], {})}
     manifest["selection"] = filters_applied
-    summary = ["# Сводка TurBox", f"Исходное задание: `{source_job}`", f"Выгрузка: {manifest['generated']}",
-               f"В списке отелей: {len(outcomes)}. В выгрузке: {len(hotels)}. Отзывов в выгрузке: {sum(len(group[2]) for group in hotels)}."]
+    exported_count = 0 if selection_scope == "statistics" else sum(len(group[2]) for group in hotels)
+    summary = ["# Сводка TurBox", f"Исходное задание `{source_job}`", f"Дата выгрузки {manifest['generated']}",
+               "## Состав выгрузки",
+               f"Отелей в выгрузке {len(hotels)}. Отзывов в выборке {sum(len(group[2]) for group in hotels)}. "
+               f"Отзывов с текстом или фрагментами в архиве {exported_count}."]
     if parameters.get("synthetic"):
         summary.append("Все отели, цены, отзывы и рейтинги вымышлены.")
     if filters_applied:
@@ -137,22 +164,28 @@ def export(output, source_job, parameters, hotels, outcomes):
                          "stay_to": "Отдых до", "published_from": "Публикация с", "published_to": "Публикация до",
                          "months": "Месяцы отдыха", "rating_min": "Оценка от", "rating_max": "Оценка до",
                          "category": "Категория туриста", "fragments": "Экспорт фрагментов",
-                         "statistics_only": "Только статистика"}
+                         "statistics_only": "Только статистика", "include_unknown": "Неизвестные даты и оценки",
+                         "include_unknown_dates": "Неизвестные даты", "include_unknown_ratings": "Неизвестные оценки",
+                         "include_comments": "Поиск в обсуждениях"}
         visible_filters = [(filter_titles[key], json.dumps(value, ensure_ascii=False))
                            for key, value in filters_applied.items() if key in filter_titles]
         if visible_filters:
             summary.extend(["### Ограничения выгрузки", table(("Параметр", "Значение"), visible_filters)])
-    with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+    mode = "w" if source_job == "SYNTHETIC_DEMO" else "x"
+    with zipfile.ZipFile(archive_path, mode, compression=zipfile.ZIP_DEFLATED) as archive:
         def put(name, content):
             archive.writestr(name, content)
             manifest["files"].append(name)
 
+        summary.append("### Полнота сбора по отелям в выгрузке")
         for item, info, reviews, report, statistics in hotels:
             identity = info["source_id"]
             if not re.fullmatch(r"al\d+", identity):
                 raise ValueError("Некорректный ID отеля в данных выгрузки")
             directory = hotel_directory(info["name"], identity)
-            summary.append(f"- {md(info['name'])} ({identity}), отзывов в экспорте: {len(reviews)}, завершение: {md(label(report.get('stop_reason')))}, полнота исходного сбора: {'подтверждена' if report.get('complete') else 'не подтверждена'}")
+            summary.append(f"- {md(info['name'])} ({identity}) · в выборке {len(reviews)} · "
+                           f"{md(label(report.get('stop_reason')))} · "
+                           f"полнота сбора {'подтверждена' if report.get('complete') else 'не подтверждена'}.")
             exported_reviews = 0 if selection_scope == "statistics" else len(reviews)
             manifest["hotels"].append({"hotel_id": identity, "reviews": len(reviews),
                                        "exported_reviews": exported_reviews, "collection": report, "directory": directory})
@@ -161,7 +194,7 @@ def export(output, source_job, parameters, hotels, outcomes):
             csv_out.writerow(map(cell, [info["name"], identity, item.get("user_price"), item.get("currency"),
                                        official, len(reviews), label(report.get("stop_reason")), info["url"]]))
             comparison.append("| " + " | ".join(md(value).replace("|", "\\|") for value in (
-                info["name"], official, sample["reviews"], sample["rating_count"], round(sample["mean"], 3) if sample["mean"] is not None else None)) + " |")
+                info["name"], official, sample["reviews"], sample["rating_count"], sample["mean"])) + " |")
             stats_rows.append({"hotel_id": identity, "name": info["name"], **statistics})
             put(f"{directory}/hotel_info.json", json.dumps({**info, "user_input": item}, ensure_ascii=False, indent=2))
             put(f"{directory}/hotel_info.md", hotel_info_md(info, item, report))
@@ -172,10 +205,15 @@ def export(output, source_job, parameters, hotels, outcomes):
                 fragments = parameters.get("fragments")
                 rows = [{key: value for key, value in row.items() if not fragments or key not in {"text", "advantages", "disadvantages", "comments"}} for row in reviews]
                 put(f"{directory}/reviews.jsonl", "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows))
-                put(f"{directory}/reviews.md", f"# {md(info['name'])}\n\nИсточник: {info['url']}\n\n" + "\n\n---\n\n".join(review_md(row, fragments) for row in reviews))
+                put(f"{directory}/reviews.md", reviews_md(info, reviews, fragments))
+        summary.extend(["## Состояние исходного задания по сбору", f"Строк в исходном списке {len(outcomes)}."])
+        included = {info["source_id"] for _, info, _, _, _ in hotels}
         for row in outcomes:
             if row.get("status") != "success":
-                summary.append(f"- {md(row.get('name'))}: {md(label(row.get('status')))} — {md(row.get('message'))}")
+                scope = "в выгрузке" if row.get("hotel_id") in included else "вне выгрузки"
+                reason = hotel_reason(row)
+                summary.append(f"- {md(row.get('name'))} ({scope}) · {md(label(reason))}"
+                               + (f" · {md(row['message'])}" if row.get("message") and reason != "stopped" else ""))
         summary += ["", "Форматы: `hotels.csv` — сводка, `statistics.*` — статистика, `hotels/` — материалы по идентификаторам.",
                     "Полнота и причины остановки хранятся в `manifest.json` и в `collection_info.json` каждого отеля."]
         statistics_text = "\n".join(comparison) + "\n\n" + "\n\n".join(statistics_md(row["name"], row) for row in stats_rows)
@@ -185,9 +223,10 @@ def export(output, source_job, parameters, hotels, outcomes):
         put("SUMMARY.md", "\n".join(summary))
         manifest["files"].append("manifest.json")
         archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
-    write_json(output / "statistics.json", stats_rows)
-    (output / "statistics.md").write_text(statistics_text, encoding="utf-8")
-    (output / "SUMMARY.md").write_text("\n".join(summary), encoding="utf-8")
+    if sidecars:
+        write_json(output / "statistics.json", stats_rows)
+        (output / "statistics.md").write_text(statistics_text, encoding="utf-8")
+        (output / "SUMMARY.md").write_text("\n".join(summary), encoding="utf-8")
     return archive_path
 
 
@@ -204,7 +243,7 @@ def statistics_md(name, result):
                         ((row["year"], row["rating"], row["count"]) for row in yearly))]
     lines += ["### Статистика выбранных отзывов",
              f"Оценок: {sample['rating_count']} из {sample['reviews']} отзывов.",
-             f"Средняя оценка выборки: {md(round(sample['mean'], 3) if sample['mean'] is not None else None)}. Медиана: {md(sample['median'])}.",
+             f"Средняя оценка выборки {md(sample['mean'])}. Медиана {md(sample['median'])}.",
              "Охват исходного сбора: " + ("подтверждён." if result["coverage_confirmed"] else "не подтверждён."),
              "Распределение оценок: " + (", ".join(f"{rating} — {count}" for rating, count in sample["distribution"].items()) or "данных нет")]
     lines.append(f"Рекомендуют: {sample.get('recommended', 0)} из {sample.get('recommendation_count', 0)} отзывов с указанием рекомендации.")
@@ -213,6 +252,15 @@ def statistics_md(name, result):
         lines += [table(("Категория", "Оценок", "Средняя"), (
             (title, categories[key]["count"], categories[key]["mean"])
             for key, title in (("food", "Питание"), ("service", "Обслуживание"), ("accommodation", "Размещение"))))]
+    if period := result.get("period"):
+        start, end = period["stay_from"], period["stay_to"]
+        span = f"{start} … {end}" if start else "даты отдыха неизвестны"
+        years = ", ".join(map(str, period["core_years"]))
+        lines += [f"Период отдыха в общей выборке {span}. Отзывов {sample['reviews']}, "
+                  f"без даты отдыха {period['unknown_stay_dates']}.",
+                  f"Период месячной и сезонной аналитики Core {years}. Оценок в расчёте {period['core_review_count']}."]
+        if sample["reviews"] != period["core_review_count"]:
+            lines.append("Core учитывает отзывы с датой отдыха и оценкой, влияющие на рейтинг, в сопоставимых годах.")
     for heading, section in (("По месяцам отдыха", "months"), ("По сезонам отдыха", "seasons")):
         slices = core.get(section, {})
         if slices:

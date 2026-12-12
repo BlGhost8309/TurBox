@@ -63,15 +63,23 @@ def parse_russian_date(date_str: str, today: Optional[date] = None) -> str:
         if not match:
             return value.replace(" ", "_")
         day = int(match.group(1))
-        month_name = match.group(2)[:3]
+        month_name = {"мая": "май"}.get(match.group(2), match.group(2)[:3])
         month = MONTHS_RU.get(month_name)
         if not month:
             return value.replace(" ", "_")
-        year = reference_date.year
-        if int(month) < reference_date.month:
+        explicit = re.search(r"\b(\d{4})\b", value)
+        year = int(explicit[1]) if explicit else reference_date.year
+        if not explicit and int(month) < reference_date.month:
             year += 1
         return f"{day}_{month}_{year}"
 
+    if match := re.fullmatch(r"(\d{1,2})\s*[-–—]\s*(\d{1,2}\s+[а-я]+.*)", date_str):
+        return f"{match[1]}-{convert_single(match[2])}"
+    if " – " in date_str:
+        start, end = date_str.split(" – ", 1)
+        if not re.search(r"\b\d{4}\b", start) and (year := re.search(r"\b\d{4}\b", end)):
+            start += f" {year[0]}"
+        return f"{convert_single(start)}-{convert_single(end)}"
     if " - " in date_str:
         start, end = date_str.split(" - ", 1)
         return f"{convert_single(start)}-{convert_single(end)}"

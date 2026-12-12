@@ -5,11 +5,19 @@ import logging
 from datetime import date, datetime
 from pathlib import Path
 from typing import Dict, List
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from turbox.paths import CONFIG_DIR
 
 logger = logging.getLogger(__name__)
+
+def hotel_search_url(url: str) -> str:
+    """Keep search inputs and drop the previous response's price and polling state."""
+    parsed = urlparse(url)
+    derived = {"cheapest_price", "last_polling_time", "status"}
+    query = "&".join(pair for pair in parsed.query.split("&")
+                     if unquote(pair.partition("=")[0]) not in derived)
+    return parsed._replace(query=query).geturl()
 
 
 def validate_hotel_url(url: str, *, earliest: date | None = None) -> None:

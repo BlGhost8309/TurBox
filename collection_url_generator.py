@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 import browser
 from browser import init_selenium, build_driver
 from turbox.hotel_config import (
+    hotel_search_url,
     parse_hotel_params_from_url,
     read_departure_cities,
     read_hotel_urls_config,
@@ -658,11 +659,45 @@ def extract_final_date(driver, original_start_date: datetime, original_end_date:
             if original_start_date.month == original_end_date.month:
                 unchanged.add(f"{original_start_date.day} - {display(original_end_date)}")
         if normalized not in unchanged:
-            return date_text
+            dates = parse_qs(urlsplit(driver.current_url).query)
+            if dates.get("start_from") and dates.get("start_to"):
+                try:
+                    first, last = (datetime.fromisoformat(dates[key][0])
+                                   for key in ("start_from", "start_to"))
+                except ValueError:
+                    first = last = None
+                if first and first <= last and (first, last) != (original_start_date, original_end_date):
+                    return format_date_range(first, last)
+            return format_date_label(date_text)
         return None
     except Exception as e:
         logger.warning(f"Не удалось извлечь дату: {e}")
         return None
+
+GENITIVE_MONTHS = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
+
+
+def format_date_range(first, last):
+    end = f"{last.day} {GENITIVE_MONTHS[last.month - 1]} {last.year} г."
+    if first == last:
+        return end
+    if first.year == last.year and first.month == last.month:
+        return f"{first.day}–{end}"
+    start = f"{first.day} {GENITIVE_MONTHS[first.month - 1]}"
+    if first.year != last.year:
+        start += f" {first.year} г."
+    return f"{start} – {end}"
+
+
+def format_date_label(label):
+    short_months = "янв фев мар апр май июн июл авг сен окт ноя дек".split()
+    pattern = r"\b(" + "|".join(short_months) + r")\b\.?"
+    label = re.sub(pattern, lambda match: GENITIVE_MONTHS[short_months.index(match[1].lower())],
+                   label, flags=re.I)
+    if re.fullmatch(r"\d{1,2}\s*[-–—]\s*\d{1,2}\s+.+", label):
+        return re.sub(r"(?<=\d)\s*[-–—]\s*(?=\d)", "–", label, count=1)
+    return label
+
 
 def fill_form_and_get_url(city: str, country: str, start_date: datetime, end_date: datetime, nights_min: int, nights_max: int, adults: int, search_min_price_data: bool, extra_filters: Dict) -> Optional[Dict]:
     request_started = time.perf_counter()
@@ -1197,7 +1232,7 @@ def run_hotel_city_mode(hotel_file=CONFIG_DIR / "hotel_urls.txt",
                 try:
                     # Reset the page for each city so a failed submission cannot
                     # reuse the previous city's result.
-                    driver.get(base_url)
+                    driver.get(hotel_search_url(base_url))
                     city_input = browser.WebDriverWait(driver, 10).until(
                         browser.EC.presence_of_element_located((browser.By.ID, "departureCity")))
                     shown_city = (city_input.get_attribute("value") or "").strip()
@@ -1211,7 +1246,7 @@ def run_hotel_city_mode(hotel_file=CONFIG_DIR / "hotel_urls.txt",
                             (city_id := parse_qs(urlsplit(d.current_url).query).get("depart_city_id"))
                             and city_id != current_city))
                         # Новая выдача загружается с подтверждёнными параметрами URL.
-                        driver.get(driver.current_url)
+                        driver.get(hotel_search_url(driver.current_url))
                     confirmed = driver.find_element(browser.By.ID, "departureCity").get_attribute("value")
                     confirmed_id = parse_qs(urlsplit(driver.current_url).query).get("depart_city_id")
                     if not confirmed_id or not confirmed or confirmed.strip().casefold() != city.casefold():
@@ -1219,7 +1254,7 @@ def run_hotel_city_mode(hotel_file=CONFIG_DIR / "hotel_urls.txt",
                     price, final_url = get_cheapest_price_and_url(driver)
                     if price == PRICE_PARSE_ERROR:
                         errors += 1
-                    details = price if price in {NO_RESULTS, PRICE_PARSE_ERROR} else f"{price} | {final_url}"
+                    details = price if price in {NO_RESULTS, PRICE_PARSE_ERROR} else f"{price} | {hotel_search_url(final_url)}"
                     hotel_lines.append(f"{city_idx}. {city} - {details}")
                 except Exception as error:
                     errors += 1

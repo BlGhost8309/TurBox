@@ -26,6 +26,7 @@ from turbox.affiliate_formatting import (
 from turbox.paths import CONFIG_DIR, DEBUG_DIR, POSTS_COLLECTIONS_DIR
 from turbox.collection_io import read_collection_urls_file
 from turbox.jobs import stop_requested
+from link_converter import AuthorizationRequired
 
 # === КОНФИГУРАЦИЯ ===
 INPUT_FILE = CONFIG_DIR / "collection_urls.txt"
@@ -57,13 +58,15 @@ logger.propagate = False
 def convert_link(driver, source, sub_id, cache, get_link):
     try:
         partner = get_link(driver, source, sub_id, cache)
+    except AuthorizationRequired:
+        raise
     except Exception as error:
         logger.warning("Ошибка Travelpayouts: %s", type(error).__name__)
         return None
     return partner if partner and partner != source else None
 
 
-def convert_collection_urls(driver, items: List[Tuple], cache: Dict, get_link, statuses) -> List[Tuple[int, str, str]]:
+def convert_collection_urls(driver, items: List[Tuple], cache: Dict, get_link, statuses, previous=None) -> List[Tuple[int, str, str]]:
     """
     Конвертирует URL в партнёрские ссылки.
     Возвращает список (index, formatted_line, partner_url or "ЦЕНА НЕ УКАЗАНА")
@@ -80,8 +83,12 @@ def convert_collection_urls(driver, items: List[Tuple], cache: Dict, get_link, s
             sub_id = generate_sub_id_for_collection(city, country, new_date_range, price)
         except ValueError:
             sub_id = generate_sub_id_fallback(city, country, price)
-        partner_url = convert_link(driver, original_url, sub_id, cache, get_link)
+        prior = (previous or {}).get(str(index), {})
+        partner_url = prior.get("partner_url") if prior.get("source_url") == original_url else None
+        if not partner_url or prior.get("sub_id") != sub_id:
+            partner_url = convert_link(driver, original_url, sub_id, cache, get_link)
         statuses.append({"key": str(index), "source_url": original_url, "partner_url": partner_url,
+                         "city": city, "country": country, "sub_id": sub_id,
                          "status": "CONVERTED" if partner_url else "CONVERSION_ERROR"})
         results.append((index, formatted_line, partner_url or original_url))
         logger.info("Сохранён #%s: %s", index, statuses[-1]["status"])
@@ -114,7 +121,7 @@ def save_results(results: List[Tuple[int, str, str]], output_dir: Path, output_f
 
 
 def run_hotel_city_converter_mode(input_file: Path, driver, cache: Dict, get_link, statuses,
-                                  output_file=None, retry_keys=None) -> Path:
+                                  output_file=None, retry_keys=None, previous=None) -> Path:
     """Обрабатывает файл hotel_cities_*.txt и заменяет ссылки на партнёрские."""
     logger.info(f"Обработка файла отелей: {input_file}")
 
@@ -137,7 +144,9 @@ def run_hotel_city_converter_mode(input_file: Path, driver, cache: Dict, get_lin
         if parsed:
             idx, city, price, url = parsed
             key = f"{hotel_number}:{idx}"
-            if price > 0 and url and not stop_requested() and (retry_keys is None or key in retry_keys):
+            prior = (previous or {}).get(key, {})
+            partner_url = prior.get("partner_url") if prior.get("source_url") == url else None
+            if price > 0 and url and not stop_requested() and (retry_keys is None or key in retry_keys or partner_url):
                 city_lat = transliterate(city)
                 # Формат sub_id: город_отель_цена (например: moskva_semt_luna_beach_108446)
                 sub_id = f"{city_lat}_{transliterate(hotel_name)[:30]}_{price}"
@@ -145,8 +154,11 @@ def run_hotel_city_converter_mode(input_file: Path, driver, cache: Dict, get_lin
                 sub_id = re.sub(r'_+', '_', sub_id).strip('_')
 
                 logger.info(f"[{idx}] Конвертация: {city} | Цена: {price} | sub_id: {sub_id}")
-                partner_url = convert_link(driver, url, sub_id, cache, get_link)
+                reused = bool(partner_url and prior.get("sub_id") == sub_id)
+                if not reused:
+                    partner_url = convert_link(driver, url, sub_id, cache, get_link)
                 statuses.append({"key": key, "status": "CONVERTED" if partner_url else "CONVERSION_ERROR",
+                                 "hotel": hotel_name, "city": city, "sub_id": sub_id,
                                  "source_url": url, "partner_url": partner_url})
                 logger.info("Сохранён #%s: %s", idx, statuses[-1]["status"])
 
@@ -155,7 +167,8 @@ def run_hotel_city_converter_mode(input_file: Path, driver, cache: Dict, get_lin
                     output_lines.append(new_line)
                     processed_count += 1
                     logger.info(f"✓ Получена партнёрская ссылка")
-                    time.sleep(random.uniform(1.0, 2.0))  # Защита от частых запросов
+                    if not reused:
+                        time.sleep(random.uniform(1.0, 2.0))
                 else:
                     logger.error("Не удалось получить ссылку для записи %s", key)
                     output_lines.append(line)  # Оставляем оригинал при ошибке
@@ -189,6 +202,7 @@ def main(argv=None):
     parser.add_argument("--hotel-mode", action="store_true", help="Режим конвертации файлов hotel_cities_*.txt")
     parser.add_argument("--output", type=Path, help="Выходной TXT")
     parser.add_argument("--retry", type=Path, help="JSON отчёт предыдущей конвертации того же входа")
+    parser.add_argument("--reuse", type=Path, help="Использовать подтверждённые ссылки из предыдущего отчёта")
     parser.add_argument("--noninteractive", action="store_true", help="Вернуть ошибку, если вход требует участия пользователя")
     args = parser.parse_args(argv)
     if args.manual_login and args.noninteractive and not args.wait_for_browser_login:
@@ -207,44 +221,42 @@ def main(argv=None):
         if args.output and (args.output.suffix.lower() != ".txt" or args.output.resolve() == input_file.resolve()):
             raise ValueError("Укажите отдельный выходной файл с расширением .txt")
         source_digest = sha256(input_file.read_bytes()).hexdigest()
-        keys = None
-        if args.retry:
-            previous = json.loads(args.retry.read_text(encoding="utf-8"))
+        converted = {}
+        if previous_path := args.retry or args.reuse:
+            previous = json.loads(previous_path.read_text(encoding="utf-8"))
             if (previous["input"] != str(input_file.resolve()) or previous["hotel_mode"] != args.hotel_mode
                     or previous.get("source_sha256") != source_digest):
                 raise ValueError("Отчёт повторной обработки относится к другому входу или режиму")
-            keys = {item["key"] for item in previous["records"] if item["status"] == "CONVERSION_ERROR"}
-            if not keys:
-                raise ValueError("В отчёте нет неудачных записей")
+            converted = {item["key"]: item for item in previous["records"]
+                         if item["status"] == "CONVERTED" and item.get("partner_url")}
         if args.hotel_mode:
             rows = input_file.read_text(encoding="utf-8").splitlines()
             has_input = any(parsed and parsed[3] for parsed in map(parse_hotel_city_line, rows))
         else:
             items = read_collection_urls_file(input_file)
-            if keys is not None:
-                items = [item for item in items if str(item[0]) in keys]
             has_input = bool(items)
         if not has_input:
             logger.error("Нет URL для конвертации")
             return 2
-        from link_converter import AuthorizationRequired, get_partner_link, login, manual_login
+        from link_converter import get_partner_link, login, manual_login
 
-        init_selenium()
-        driver = browser.build_driver(eager=True)
-        try:
-            if args.manual_login:
-                manual_login(driver, wait_for_browser=args.wait_for_browser_login)
-            else:
-                login(driver, force_login=args.force_login, interactive=not args.noninteractive)
-        except AuthorizationRequired as error:
-            logger.error("Требуется ручной вход Travelpayouts: %s", error)
-            return 3
+        def link_for_row(_driver, source, sub_id, cache):
+            nonlocal driver
+            if driver is None:
+                init_selenium()
+                driver = browser.build_driver(eager=True)
+                if args.manual_login:
+                    manual_login(driver, wait_for_browser=args.wait_for_browser_login)
+                else:
+                    login(driver, force_login=args.force_login, interactive=not args.noninteractive)
+            return get_partner_link(driver, source, sub_id, cache)
+
         statuses = []
         if args.hotel_mode:
-            output_file = run_hotel_city_converter_mode(input_file, driver, {}, get_partner_link, statuses,
-                                                        args.output, keys)
+            output_file = run_hotel_city_converter_mode(input_file, driver, {}, link_for_row, statuses,
+                                                        args.output, previous=converted)
         else:
-            results = convert_collection_urls(driver, items, {}, get_partner_link, statuses)
+            results = convert_collection_urls(driver, items, {}, link_for_row, statuses, converted)
             output_file = save_results(results, OUTPUT_DIR, args.output)
         report_path = output_file.with_suffix(".json")
         report_path.write_text(json.dumps({"input": str(input_file.resolve()), "hotel_mode": args.hotel_mode,
@@ -253,6 +265,9 @@ def main(argv=None):
         succeeded = sum(row["status"] == "CONVERTED" for row in statuses)
         logger.info("Партнёрских ссылок: %s из %s. Статусы: %s", succeeded, len(statuses), report_path)
         return 130 if stop_requested() else (0 if statuses and succeeded == len(statuses) else 2)
+    except AuthorizationRequired as error:
+        logger.error("Требуется ручной вход Travelpayouts: %s", error)
+        return 3
     except Exception as error:
         logger.error("Конвертация не завершена: %s", type(error).__name__)
         if isinstance(error, ValueError):

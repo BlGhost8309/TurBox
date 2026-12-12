@@ -39,13 +39,15 @@ def text_of(node):
 
 def extract_reviews(html, url, hotel_id, detail=False):
     soup = BeautifulSoup(html, 'html.parser')
-    nodes = soup.select('[itemtype$="/Review"], [data-review-id], article.review, .review-item, .review-block, article.rev-grid, section.hreview')
-    if not nodes and detail and soup.select_one('[itemprop="reviewBody"], .review__text, .review-text'):
+    nodes = soup.select('article.rev-grid') if detail else []
+    if not nodes:
+        nodes = soup.select('[itemtype$="/Review"], [data-review-id], article.review, .review-item, .review-block, section.hreview')
+    if not nodes and detail and soup.select_one('[itemprop="reviewBody"], .review__text, .review-text, .js-review-text'):
         nodes = [soup.select_one('main') or soup.body or soup]
     items = []
     for node in nodes:
         body = node.select_one('[itemprop="reviewBody"], .review__text, .review-text, [data-review-text], .js-review-text, .hreview__content .bth__txt')
-        if not body:
+        if not body and not detail:
             continue
         link = None if detail else node.select_one('a[href*="/review/"]')
         review_url = urljoin(url, link['href']) if link else url
@@ -53,7 +55,7 @@ def extract_reviews(html, url, hotel_id, detail=False):
         rid = node.get('data-review-id') or (match.group(1) if match else None)
         if not rid:
             continue  # Do not invent a source ID or bind a whole listing as one review.
-        copied = BeautifulSoup(str(body), 'html.parser')
+        copied = BeautifulSoup(str(body) if body else "", 'html.parser')
         for excluded in copied.select('.comment, [data-comment-id], .hotel-response, script, style'):
             excluded.decompose()
         content = copied.get_text('\n', strip=True)
@@ -77,47 +79,83 @@ def extract_reviews(html, url, hotel_id, detail=False):
             if rating is not None and not 0 <= rating <= 5:
                 rating = None
         categories = {}
-        for field, selectors in {
-            'food': '[data-food-rating], [itemprop="foodRating"]',
-            'service': '[data-service-rating], [itemprop="serviceRating"]',
-            'accommodation': '[data-accommodation-rating], [itemprop="accommodationRating"]',
+        detailed_scores = {}
+        for element in node.select('.rating__detail li'):
+            score, label = element.select_one('b'), element.select_one('span')
+            if score and label:
+                detailed_scores[normalized(label.get_text(" ", strip=True))] = score.get_text(strip=True)
+        for field, (selectors, label) in {
+            'food': ('[data-food-rating], [itemprop="foodRating"], .hreview__bb-food b', 'питание'),
+            'service': ('[data-service-rating], [itemprop="serviceRating"], .hreview__bb-serv b', 'сервис'),
+            'accommodation': ('[data-accommodation-rating], [itemprop="accommodationRating"], .hreview__bb-acomm b', 'размещение'),
         }.items():
             element = node.select_one(selectors)
-            value = (element.get(f'data-{field}-rating') or element.get('content') or text_of(element)) if element else None
+            value = (element.get(f'data-{field}-rating') or element.get('content') or text_of(element)) if element else detailed_scores.get(label)
             number = re.fullmatch(r'\s*([0-5](?:[.,]\d+)?)\s*', value or '')
             if number and (score := float(number[1].replace(',', '.'))) <= 5:
                 categories[f'{field}_rating'] = score
         recommendation = node.select_one('[data-recommended]')
         recommended = recommendation.get('data-recommended') if recommendation else node.get('data-recommended')
         recommended = {'true': True, 'false': False, '1': True, '0': False}.get(str(recommended).lower())
+        if recommended is None:
+            if node.select_one('.recommend-icon.fa-thumbs-up, .hreview__rec.fa-thumbs-up'):
+                recommended = True
+            elif node.select_one('.recommend-icon.fa-thumbs-down, .hreview__rec.fa-thumbs-down'):
+                recommended = False
         review_kind = node.get('data-review-kind')
         if not review_kind:
-            kind = text_of(node.select_one('.hreview__type')) or ''
+            kind = text_of(node.select_one('.hreview__type, .rating__check .bold')) or ''
             detected = re.match(r'^\s*(корректный отзыв|рекламный тур|correct review|advertising tour|мини[- ]отзыв|mini[- ]review|отзыв|review)\b', kind, re.I)
             review_kind = detected[1].casefold() if detected else None
         from core.parser.extractors import _affects_hotel_rating
 
         affects_hotel_rating = _affects_hotel_rating(review_kind)
+        source_status = node.select_one('.rev-ip:not(.rev-ip--border) b')
+        status_text = normalized(source_status.get_text(" ", strip=True)) if source_status else ""
+        if status_text.startswith("статус отзыва:"):
+            if "не влияет на рейтинг отеля" in status_text:
+                affects_hotel_rating = False
+            elif "влияет на рейтинг отеля" in status_text:
+                affects_hotel_rating = True
         comments = []
         comment_scope = soup if detail else node
-        for c in comment_scope.select('[data-comment-id], .comment, .hotel-response'):
-            if c.find_parent(attrs={'data-comment-id': True}):
+        comment_nodes = comment_scope.select('[data-comment-id], .comment, .hotel-response')
+        for c in comment_nodes:
+            body_node = c.select_one('.comment-text, .js-comment-text, .comment__txt')
+            if not body_node and c.select_one('[data-comment-id], .comment, .hotel-response'):
                 continue
             date_node = c.select_one('time, .comment-date, .comment__date')
             role_text = text_of(c.select_one('.comment__user')) or ''
+            comment_text = text_of(body_node or c)
+            if not comment_text:
+                continue
             comments.append({'id': c.get('data-comment-id') or c.get('data-id'),
                              'kind': 'hotel_response' if 'hotel-response' in c.get('class', []) or c.get('data-role') == 'hotel' or 'Отельер' in role_text else 'user_comment',
-                             'text': text_of(c.select_one('.comment-text, .js-comment-text') or c),
+                             'text': comment_text,
                              'published_at': parse_date(date_node.get('datetime') or text_of(date_node)) if date_node else None})
-        truncated = bool(body.select_one('a[href*="/review/"], .read-more')) or content.endswith(('...', '…'))
+        advantages = text_of(node.select_one('.review-pros, [data-pros], .pros-cons ul.green'))
+        disadvantages = text_of(node.select_one('.review-cons, [data-cons], .pros-cons ul.red'))
+        if content:
+            truncated = bool(body.select_one('a[href*="/review/"], .read-more')) or content.endswith(('...', '…'))
+            text_status = 'partial' if not detail or truncated else 'complete'
+        elif re.search(r'(?<!\d)0\s+символов\s+в\s+тексте|(?:текст отзыва|текст рецензии) отсутствует'
+                       r'|автор отзыва не дал разв[её]рнутого описания',
+                       node.get_text(" ", strip=True), re.I):
+            text_status = 'absent'
+        elif body or advantages or disadvantages or published or stay_node or rating_node:
+            text_status = 'extraction_error'
+        else:
+            continue
+        tourist = node.select_one('.tourist-category, .time-block > span:first-child, .hreview__bb-whom .hint')
+        category = re.sub(r'^Отдыхал[аи]?\s+', '', tourist.get_text(' ', strip=True), flags=re.I) if tourist else None
         items.append({'id': str(rid), 'hotel_id': hotel_id, 'source': 'tophotels', 'url': review_url,
-                      'title': text_of(node.select_one('[itemprop="name"], h1, h2, h3, .hreview__content .bth__ttl-h1')),
-                      'text': content, 'text_complete': bool(detail and not truncated),
-                      'advantages': text_of(node.select_one('.review-pros, [data-pros], .pros-cons ul.green')),
-                      'disadvantages': text_of(node.select_one('.review-cons, [data-cons], .pros-cons ul.red')),
+                      'title': text_of(node.select_one('[itemprop="name"], .title h1, .hreview__content .bth__ttl-h1')
+                                       or node.select_one('h1, h2, h3')),
+                      'text': content, 'text_complete': text_status == 'complete', 'text_status': text_status,
+                      'advantages': advantages, 'disadvantages': disadvantages,
                       'rating': rating, 'published_at': parse_date(pub_value), 'stay_date': stay_date,
                       'stay_month': stay_month, 'stay_raw': stay_raw,
-                      'tourist_category': text_of(node.select_one('.tourist-category, .time-block > span:first-child, .hreview__bb-whom .hint')),
+                      'tourist_category': category,
                       'comments': comments, 'comments_complete': False, 'fetched_at': now(),
                       'recommended': recommended, 'review_kind': review_kind,
                       'affects_hotel_rating': affects_hotel_rating, **categories})

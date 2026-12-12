@@ -9,7 +9,9 @@ import os
 import json
 import argparse
 import logging
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urljoin, urlsplit
+
+import requests
 from turbox.jobs import stop_requested
 from pathlib import Path
 from typing import Dict, Optional
@@ -337,6 +339,8 @@ def login(driver, force_login=False, interactive=True):
 
 
 PARTNER_ROW_SELECTOR = 'tr[data-testid^="brand-tools-link-"]'
+TRAVELPAYOUTS_TRACKING = {"advert", "deep_link_sub1", "deep_link_sub2", "erid", "sub_id",
+                         "utm_campaign", "utm_medium", "utm_source"}
 
 
 def matching_new_partner_links(driver, previous_rows, sub_id, source_url):
@@ -353,17 +357,71 @@ def matching_new_partner_links(driver, previous_rows, sub_id, source_url):
     return links
 
 
+def partner_destination_matches(partner_url, source_url):
+    """Verify a Travelpayouts result without fetching the tour page or changing erid."""
+    partner = urlsplit(partner_url)
+    if partner.scheme != "https" or partner.netloc != "onlinetours.tpx.gr":
+        return False
+    expected = urlsplit(source_url)
+    try:
+        with requests.get(partner_url, allow_redirects=False, timeout=5, stream=True) as response:
+            if not response.is_redirect or not response.headers.get("Location"):
+                return False
+            actual = urlsplit(urljoin(partner_url, response.headers["Location"]))
+    except requests.RequestException:
+        return False
+    if (actual.scheme, actual.netloc, actual.path, actual.fragment) != (
+            expected.scheme, expected.netloc, expected.path, expected.fragment):
+        return False
+    original = parse_qsl(expected.query, keep_blank_values=True)
+    redirected = parse_qsl(actual.query, keep_blank_values=True)
+    original_keys = {key for key, _ in original}
+    added_tracking = TRAVELPAYOUTS_TRACKING - original_keys
+    redirected = [pair for pair in redirected if pair[0] not in added_tracking]
+    return sorted(original) == sorted(redirected)
+
+
 def get_partner_link(driver, book_url: str, sub_id: str, cache: Dict[str, str]) -> Optional[str]:
     cache_key = f"{book_url}|{sub_id}"
     if cache_key in cache:
         return cache[cache_key]
 
+    if stop_requested():
+        return None
     if driver.current_url != TOOLS_URL:
         driver.get(TOOLS_URL)
 
     link_input = browser.WebDriverWait(driver, 10).until(
         browser.EC.presence_of_element_located((browser.By.ID, "brand-tools-link-input"))
     )
+    checked = {}
+
+    def verified_links(page, known_rows):
+        if stop_requested():
+            return True
+        links = matching_new_partner_links(page, known_rows, sub_id, book_url)
+        for link in sorted(links):
+            if link not in checked and not stop_requested():
+                checked[link] = partner_destination_matches(link, book_url)
+        return {link for link in links if checked.get(link)}
+
+    # History may initially contain only a loading placeholder.
+    try:
+        browser.WebDriverWait(driver, 4).until(lambda page: stop_requested() or any(
+            element.text.strip().startswith("https://") for element in page.find_elements(
+                By.CSS_SELECTOR, '[data-testid="brand-tools-link-title"]')))
+    except browser.TimeoutException:
+        pass
+
+    # A previous conversion may have created exactly this link already.
+    added = verified_links(driver, set())
+    if stop_requested():
+        return None
+    if len(added) == 1:
+        partner_link = next(iter(added))
+        cache[cache_key] = partner_link
+        logger.info("Повторно использована партнёрская ссылка для исходного URL и метки")
+        return partner_link
 
     driver.execute_script("arguments[0].focus();", link_input)
     link_input.send_keys(browser.Keys.CONTROL + "a")
@@ -385,24 +443,30 @@ def get_partner_link(driver, book_url: str, sub_id: str, cache: Dict[str, str]) 
     previous_rows = {row.get_attribute("data-testid")
                      for row in driver.find_elements(By.CSS_SELECTOR, PARTNER_ROW_SELECTOR)}
 
+    if stop_requested():
+        return None
     generate_btn.click()
 
     # Список пополняется при фоновой загрузке истории. Учитываем только новую строку
     # с нужной партнёрской меткой. Повторный клик может создать дубликат.
     try:
         added = browser.WebDriverWait(driver, 8).until(
-            lambda page: matching_new_partner_links(page, previous_rows, sub_id, book_url))
+            lambda page: verified_links(page, previous_rows))
     except browser.TimeoutException:
         # История может отставать от сохранения на сервере. Обновляем страницу
         # один раз, не нажимая повторно кнопку генерации.
+        if stop_requested():
+            return None
         driver.refresh()
         try:
             added = browser.WebDriverWait(driver, 12).until(
-                lambda page: matching_new_partner_links(page, previous_rows, sub_id, book_url))
+                lambda page: verified_links(page, set()))
         except browser.TimeoutException:
-            logger.error("Travelpayouts не показал новую ссылку с ожидаемой меткой")
+            logger.error("Travelpayouts не показал ссылку с ожидаемыми меткой и адресом назначения")
             return None
 
+    if stop_requested():
+        return None
     if len(added) != 1:
         logger.error("Travelpayouts вернул несколько новых ссылок. Соответствие запросу неоднозначно")
         return None
